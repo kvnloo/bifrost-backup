@@ -1,0 +1,1 @@
+- fix: Qdrant indexes only filterable fields in annotated schemas, avoiding unnecessary semantic-cache response indexes while preserving legacy schemas and existing indexes
