@@ -1,1 +1,2 @@
+- fix: Redis/Valkey and Weaviate index only filterable fields in annotated schemas, avoiding indexes on semantic-cache response payloads while preserving legacy schemas and existing indexes
 - fix: Qdrant indexes only filterable fields in annotated schemas, avoiding unnecessary semantic-cache response indexes while preserving legacy schemas and existing indexes
