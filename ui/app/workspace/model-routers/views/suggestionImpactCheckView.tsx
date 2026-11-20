@@ -46,6 +46,7 @@ export function useImpactCheckStart(routerId: string, staged: StagedSuggestion[]
 			const { check_id } = await startCheck({
 				routerId,
 				examples: draft.examples,
+				signals: draft.signals,
 				suggestionIds: draft.suggestionIds,
 				maxRequests,
 				draftKey: draft.key,
