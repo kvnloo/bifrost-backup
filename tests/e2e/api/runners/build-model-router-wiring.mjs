@@ -49,6 +49,15 @@ const PREFIX = "mr-";
 const CLASSIFIER_MODELS = ["classify", "decide", "embed"];
 // The upstream model each classifier type calls, as its row's routing metadata records it.
 const CLASSIFIER_CALL = { llm: "classify", decision: "decide", semantic: "embed" };
+// The suggestion settings an impact check needs on its router, run on demand only, every model on the
+// scenario's classifier provider.
+const SUGGESTION_SETTINGS = (h) => ({
+  enabled: false,
+  provider: h.p("cls"),
+  model: "classify",
+  tier: { classifier: "llm", provider: h.p("cls"), model: "classify" },
+  embedding: { provider: h.p("cls"), model: "embed" },
+});
 // Marker phrases: a request carrying one is that tier to every fixture-backed classifier.
 const PHRASES = { simple_keywords: ["TIER=SIMPLE"], medium_keywords: ["TIER=MEDIUM"], complex_keywords: ["TIER=COMPLEX"] };
 
@@ -193,6 +202,7 @@ function classifierBody(sid, c) {
     case "decision": {
       const decision = { provider, model: "decide" };
       if (c.minConfidence != null) decision.min_confidence = c.minConfidence;
+      if (c.criteria) decision.criteria = c.criteria;
       return { classifier: "decision", decision };
     }
     case "semantic": {
@@ -513,6 +523,11 @@ function expandScenario(sc) {
         }
         created.routers.push(step.ref);
         mutation(step.label || `create router ${step.ref}`, "POST", ["api", "routing", "model-routers"], body);
+        break;
+      }
+      case "routerUpdate": {
+        // The whole router sent again, as the dashboard saves it.
+        mutation(step.label || `update router ${step.ref}`, "PUT", ["api", "routing", "model-routers", nameSeg(sid, step.ref)], routerBody(sid, step), [200]);
         break;
       }
       case "routing": {
@@ -1706,6 +1721,37 @@ const SCENARIOS = [
         { type: "log", expect: { router: "r", tier: null }, label: "the row names the router and no tier" },
         { type: "cleanup" },
       ])),
+
+  scenario("classifier-decision-signal", "Classifier router (decision): a tier signal saved on the router routes",
+    "A decision router reads the tier signals saved on it: a request the decision model can place only by a signal keeps the requested model until the signal is saved on the router's tier, as accepting a signal suggestion saves it, and routes to that tier's target after.",
+    (h) => [
+      { type: "provider", ref: "a" },
+      { type: "provider", ref: "s" },
+      { type: "provider", ref: "cls" },
+      { type: "router", ref: "r", cel: h.gate(), priority: 10, classifier: { type: "decision" }, targets: [h.tierTarget("SIMPLE", "s", h.m("ok", "s"))] },
+      { type: "send", model: h.route("a", h.m("ok", "a")), text: "SIGNAL=refund-status-lookup where is my refund", expect: { provider: "a", model: h.m("ok", "a") }, label: "before the signal is saved, the request keeps the requested model" },
+      { type: "log", expect: { router: "r", tier: null }, label: "and the row names no tier" },
+      { type: "routerUpdate", ref: "r", cel: h.gate(), priority: 10, classifier: { type: "decision", criteria: { SIMPLE: { signals: ["refund-status-lookup"] } } }, targets: [h.tierTarget("SIMPLE", "s", h.m("ok", "s"))], label: "save the signal on the SIMPLE tier" },
+      { type: "getRouter", ref: "r", check: ["var signals = (((router.decision || {}).criteria || {}).SIMPLE || {}).signals || [];", "if (signals.indexOf('refund-status-lookup') < 0) { throw new Error('the saved SIMPLE signals are ' + JSON.stringify(signals)); }"], label: "the router keeps the signal" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), text: "SIGNAL=refund-status-lookup where is my refund", expect: { provider: "s" }, label: "the request now routes to the SIMPLE target by the signal" },
+      { type: "log", expect: { router: "r", tier: "SIMPLE", classifierCall: "decide" }, label: "the row records the SIMPLE tier" },
+      { type: "cleanup" },
+    ]),
+
+  scenario("decision-impact-check-signals", "Impact checks of a decision router's draft take signals",
+    "An impact check checks a draft of tier examples, tier signals or both: a draft of signals alone passes the checks of the draft, a draft with neither is refused, and a semantic router, whose draft is replayed instead, refuses a check.",
+    (h) => [
+      { type: "provider", ref: "cls" },
+      { type: "provider", ref: "s" },
+      { type: "router", ref: "d", cel: h.gate(), priority: 10, classifier: { type: "decision", suggestions: SUGGESTION_SETTINGS(h) }, targets: [h.tierTarget("SIMPLE", "s", h.m("ok", "s"))] },
+      { type: "router", ref: "sem", cel: h.and(`headers["x-mr-sem"] == "1"`), priority: 20, classifier: { type: "semantic" }, targets: [h.tierTarget("SIMPLE", "s", h.m("ok", "s"))] },
+      { type: "api", method: "POST", path: ["api", "routing", "model-routers", h.p("d"), "suggestions", "impact-examples"], body: { examples: [], signals: [] }, expectStatus: 400, expectSubstr: "the draft adds no examples or signals", label: "a draft with neither examples nor signals is refused" },
+      { type: "api", method: "POST", path: ["api", "routing", "model-routers", h.p("sem"), "suggestions", "impact-examples"], body: { signals: [{ tier: "SIMPLE", text: "a refund status lookup" }] }, expectStatus: 409, expectSubstr: "impact checks are for decision-model routers", label: "a semantic router refuses a check of signals" },
+      // A started check keeps the requests it reads in a shared vector store, which this suite does not
+      // run, so a draft of signals alone gets past every check of the draft and is refused only for that.
+      { type: "api", method: "POST", path: ["api", "routing", "model-routers", h.p("d"), "suggestions", "impact-examples"], body: { signals: [{ tier: "SIMPLE", text: "a refund status lookup" }], max_requests: 10 }, expectStatus: 503, expectSubstr: "phrase suggestions need a shared vector store", label: "a draft of signals alone passes the draft checks and waits only on a shared vector store" },
+      { type: "cleanup" },
+    ]),
 
   scenario("classifier-decision-confidence", "Classifier router (decision): the confidence floor",
     "A decision classifier answer below the router's min_confidence publishes no tier, so the router keeps the requested model. A min_confidence above 1 is refused.",

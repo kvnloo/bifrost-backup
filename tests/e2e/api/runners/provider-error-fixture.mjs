@@ -48,6 +48,18 @@ const tierMarker = (text) => {
 	const m = /TIER=(SIMPLE|MEDIUM|COMPLEX)(?:@([0-9.]+))?/i.exec(text);
 	return m ? { tier: m[1].toUpperCase(), confidence: m[2] !== undefined ? Number(m[2]) : 0.99 } : null;
 };
+// A decision request whose text carries "SIGNAL=<token>" and no tier marker is the tier whose criteria name that
+// token among the choices the gateway sends, so a router routes by a signal only once the signal is saved on it.
+const signalTier = (text, questions) => {
+	const m = /SIGNAL=([A-Za-z0-9-]+)/.exec(text);
+	if (!m) return null;
+	for (const q of questions) {
+		for (const choice of Array.isArray(q?.choices) ? q.choices : []) {
+			if (JSON.stringify(choice?.description ?? "").includes(m[1])) return { tier: String(choice.value), confidence: 0.99 };
+		}
+	}
+	return null;
+};
 const tierVector = (text) => {
 	const marker = tierMarker(String(text));
 	const vector = [0, 0, 0, 0];
@@ -276,8 +288,9 @@ const server = http.createServer((req, res) => {
 			// so only the latest user message can carry the tier marker.
 			const turns = Array.isArray(parsed.input) ? parsed.input : [];
 			const latest = [...turns].reverse().find((message) => message && message.role === "user");
-			const marker = tierMarker(typeof latest?.content === "string" ? latest.content : JSON.stringify(latest?.content ?? ""));
+			const text = typeof latest?.content === "string" ? latest.content : JSON.stringify(latest?.content ?? "");
 			const questions = Array.isArray(parsed.questions) ? parsed.questions : [];
+			const marker = tierMarker(text) ?? signalTier(text, questions);
 			return send(200, {}, JSON.stringify({
 				model,
 				answers: questions.map((q) => ({ type: q.type || "choice", name: q.name, choice: marker ? marker.tier : "UNKNOWN", confidence: marker ? marker.confidence : 0 })),
