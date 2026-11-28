@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,5 +220,41 @@ func TestProxiedPluginDownloadClientHonoursGlobalProxy(t *testing.T) {
 			continue
 		}
 		proxytest.AssertRoute(t, set, tt.want, tt.target, nil)
+	}
+}
+
+// TestPluginURLErrorsCarryNoCredentials pins that no error from downloading a plugin, and no
+// redacted form of its URL, carries the URL's userinfo, query or fragment, which may hold a token.
+func TestPluginURLErrorsCarryNoCredentials(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
+	assert.Equal(t, "https://plugins.example/dir/plugin.star", RedactPluginURL("https://user:hunter2@plugins.example/dir/plugin.star?token=hunter2#hunter2"))
+	assert.Equal(t, "/opt/plugins/plugin.star", RedactPluginURL("/opt/plugins/plugin.star"), "a local path is returned as is")
+	assert.NotContains(t, RedactPluginURL("https://user:hunter2@plugins.example/%zz?token=hunter2"), "hunter2", "a URL that does not parse")
+
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(make([]byte, 64))
+	}))
+	defer big.Close()
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	withToken := func(base string) string {
+		return strings.Replace(base, "http://", "http://user:hunter2@", 1) + "/plugin.star?token=hunter2"
+	}
+	for name, fetch := range map[string]func() error{
+		"body over the limit": func() error { _, err := fetchPlugin(withToken(big.URL), newPlainClient(), 8); return err },
+		"server unreachable":  func() error { _, err := fetchPlugin(withToken(closed.URL), newPlainClient(), 8); return err },
+		"URL does not parse": func() error {
+			_, err := fetchPlugin("http://user:hunter2@host/%zz?token=hunter2", newPlainClient(), 8)
+			return err
+		},
+		"sha256 mismatch": func() error {
+			path, pin := withToken(big.URL), strings.Repeat("0", 64)
+			_, err := NewStarlarkPluginLoader(newPlainClient()).Load(StarlarkPluginConfig{Name: "pinned", Path: &path, SHA256: &pin})
+			return err
+		},
+	} {
+		err := fetch()
+		require.Error(t, err, name)
+		assert.NotContains(t, err.Error(), "hunter2", name)
 	}
 }
