@@ -393,6 +393,24 @@ func TestConvertToBifrostContext_CacheNoStoreHeaderIgnoresCase(t *testing.T) {
 	}
 }
 
+// TestConvertToBifrostContext_KeepsTheUserAgentForCacheScoping pins that the request's User-Agent
+// reaches the context's request headers, which the semantic cache reads to scope entries by client
+// app (cache_by_agent).
+func TestConvertToBifrostContext_KeepsTheUserAgentForCacheScoping(t *testing.T) {
+	matcher := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{})
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("User-Agent", "claude-cli/2.0.14 (external, cli)")
+
+	bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{matcher: matcher})
+	defer cancel()
+
+	headers, _ := bifrostCtx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	if got := headers["user-agent"]; got != "claude-cli/2.0.14 (external, cli)" {
+		t.Errorf("expected the User-Agent in the request headers, got %q", got)
+	}
+}
+
 // TestConvertToBifrostContext_PrefixWildcardDirectForwarding verifies that
 // prefix wildcard patterns like "anthropic-*" work for direct header forwarding
 // (without x-bf-eh- prefix).
