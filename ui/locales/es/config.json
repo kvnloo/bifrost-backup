@@ -2386,6 +2386,7 @@
 				"searchPlaceholder": "Buscar ejecuciones",
 				"anyStatus": "Cualquier estado",
 				"compare": "Comparar",
+				"compareDifferentDatasets": "Elige ejecuciones del mismo conjunto de datos para compararlas.",
 				"selected": "Seleccionadas: {{count}}",
 				"selectRun": "Seleccionar {{name}}",
 				"actionsFor": "Acciones para {{name}}",
