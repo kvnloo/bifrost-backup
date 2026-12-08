@@ -160,7 +160,6 @@ interface DatasetGridProps {
 	reloadKey: number;
 	canEdit: boolean;
 	onSelectedRowsChange: (rowIds: string[]) => void;
-	onTotalChange?: (total: number) => void;
 	onAddColumn?: () => void;
 	onColumnMenu?: (menu: DatasetGridColumnMenu) => void;
 	onColumnsReordered?: (columnIds: string[]) => void;
@@ -231,7 +230,6 @@ export function DatasetGrid({
 	reloadKey,
 	canEdit,
 	onSelectedRowsChange,
-	onTotalChange,
 	onAddColumn,
 	onColumnMenu,
 	onColumnsReordered,
@@ -301,14 +299,10 @@ export function DatasetGrid({
 		return next;
 	}, []);
 
-	const changeTotal = useCallback(
-		(next: number) => {
-			totalRef.current = next;
-			setTotal(next);
-			onTotalChange?.(next);
-		},
-		[onTotalChange],
-	);
+	const changeTotal = useCallback((next: number) => {
+		totalRef.current = next;
+		setTotal(next);
+	}, []);
 
 	const showError = useCallback(
 		(error: unknown, title?: string) =>
