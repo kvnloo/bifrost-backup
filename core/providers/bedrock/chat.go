@@ -195,7 +195,7 @@ func (response *BedrockConverseResponse) ToBifrostChatResponse(ctx context.Conte
 					reasoningDetails = append(reasoningDetails, schemas.ChatReasoningDetails{
 						Index: len(reasoningDetails),
 						Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
-						Data:  contentBlock.ReasoningContent.RedactedContent,
+						Data:  new(converseRedactedThinkingToken(model, *contentBlock.ReasoningContent.RedactedContent)),
 					})
 				}
 			}
@@ -398,6 +398,7 @@ type BedrockStreamState struct {
 	nextToolCallIndex         int
 	contentBlockToToolCallIdx map[int]int
 	ctx                       context.Context
+	model                     string // decides how a redactedContent block is carried (converseLabelsReasoningTokens)
 }
 
 // NewBedrockStreamState returns initialised stream state for one streaming response.
@@ -597,7 +598,7 @@ func (chunk *BedrockStreamEvent) ToBifrostChatCompletionStream(state *BedrockStr
 										{
 											Index: 0,
 											Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
-											Data:  reasoningContentDelta.RedactedContent,
+											Data:  new(converseRedactedThinkingToken(state.model, *reasoningContentDelta.RedactedContent)),
 										},
 									},
 								},
