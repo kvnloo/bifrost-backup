@@ -36,6 +36,7 @@ type admissionStats struct {
 	droppedByAge, shedCallbacks             atomic.Int64
 	chargedHighWater                        atomic.Int64
 	lastShedWarn                            atomic.Int64                     // unix nanos of the last shed-callback warning
+	lastAgeWarn                             atomic.Int64                     // unix nanos of the last dropped-by-age warning
 	lastWarn                                [admitUnsizable + 1]atomic.Int64 // unix nanos of the last warning per outcome
 	lastStripWarn                           atomic.Int64                     // unix nanos of the last stripped-row warning
 	strippedForCapacity                     atomic.Int64                     // parked rows stored without their content because their growth did not fit
@@ -107,6 +108,7 @@ func (p *LoggerPlugin) admit(entry *writeQueueEntry, mode admitMode) admitOutcom
 		if len(p.writeQueue) == cap(p.writeQueue) {
 			return admitFull
 		}
+		entry.admittedAt = p.writerNow()
 		if !chargeOwnedRow(entry) {
 			return admitUnsizable
 		}
@@ -568,7 +570,7 @@ func (p *LoggerPlugin) dropEntries(entries []*writeQueueEntry) {
 // row is released to the queue by writeHeldRow, or swept by sealAndSweep. A
 // refused row is returned with its outcome for the caller to count.
 func (p *LoggerPlugin) parkRow(entry *logstore.Log, callback func(entry *logstore.Log)) (*writeQueueEntry, admitOutcome) {
-	row := &writeQueueEntry{log: entry, callback: callback}
+	row := &writeQueueEntry{log: entry, callback: callback, admittedAt: p.writerNow()}
 	if !chargeOwnedRow(row) {
 		return row, admitUnsizable
 	}
