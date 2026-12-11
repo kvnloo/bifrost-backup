@@ -476,7 +476,8 @@ func (p *LoggerPlugin) batchByteTarget() int {
 // that is its last owner: every refusal but a closed plugin is one lost row in
 // dropped_requests. A full queue or a capacity refusal is attributed to a
 // migration pause when the writer is paused; capacity, oversize and unsizable
-// refusals also count in their class with the entry's charge, and a row
+// refusals also count in their class with the entry's charge, after the total,
+// so a reader that loads the class first never sees it above the total; a row
 // stripped of an unsizable value counts once as unsizable too. A warning is
 // logged at most once per reason per refusalWarnInterval.
 func (p *LoggerPlugin) countRefusal(outcome admitOutcome, entry *writeQueueEntry, kind, id string) {
@@ -488,17 +489,17 @@ func (p *LoggerPlugin) countRefusal(outcome admitOutcome, entry *writeQueueEntry
 	case admitSendFailed:
 		p.droppedRequests.Add(1)
 	case admitCapacity:
+		p.countDrop()
 		s.refusedCapacity.Add(1)
 		s.refusedCapacityBytes.Add(charge)
-		p.countDrop()
 	case admitOversize:
+		p.droppedRequests.Add(1)
 		s.refusedOversize.Add(1)
 		s.refusedOversizeBytes.Add(charge)
-		p.droppedRequests.Add(1)
 	case admitUnsizable:
+		p.droppedRequests.Add(1)
 		s.refusedUnsizable.Add(1)
 		s.refusedUnsizableBytes.Add(charge)
-		p.droppedRequests.Add(1)
 	default:
 		return
 	}
