@@ -105,4 +105,28 @@ test("Baseten rows stay with baseten and Hugging Face Baseten rows with huggingf
   assert.strictEqual(providerOfFolder("61. Hugging Face Baseten model discovery (#6631)", withBaseten), "huggingface");
 });
 
+// Alchemy rows embed upstream vendor names in model ids (such as
+// alchemy/openai/whisper-large-v3-turbo), so openai must not claim them.
+test("Alchemy rows stay with alchemy even when the model id names openai", () => {
+  const withAlchemy = makeMatchProvider((p) => ["openai", "anthropic", "alchemy"].includes(p));
+  const folder = "451. Alchemy provider (alchemy provider)";
+  const whisperRow = {
+    name: "/v1/audio/transcriptions - transcribe audio through Alchemy - alchemy/openai/whisper-large-v3-turbo",
+    request: { url: { raw: "{{baseUrl}}/v1/audio/transcriptions" } },
+  };
+  assert.strictEqual(providerOfItem(whisperRow, [folder], withAlchemy), "alchemy");
+  assert.strictEqual(
+    providerOfLogLine("post http://localhost:8080/v1/audio/transcriptions [200 ok]", folder, withAlchemy),
+    "alchemy"
+  );
+  assert.strictEqual(
+    withAlchemy("/v1/audio/transcriptions - transcribe audio through alchemy - alchemy/openai/whisper-large-v3-turbo"),
+    "alchemy"
+  );
+  assert.strictEqual(
+    withAlchemy("/v1/chat/completions - answer through the alchemy chat api - alchemy/zai-org/glm-5.3"),
+    "alchemy"
+  );
+});
+
 console.log(`\n${passed} passed`);
