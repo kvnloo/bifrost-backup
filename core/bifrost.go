@@ -33,6 +33,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/byteplus"
 	"github.com/maximhq/bifrost/core/providers/cerebras"
 	"github.com/maximhq/bifrost/core/providers/cloudflare"
+	"github.com/maximhq/bifrost/core/providers/cloudwise"
 	"github.com/maximhq/bifrost/core/providers/cohere"
 	"github.com/maximhq/bifrost/core/providers/databricks"
 	"github.com/maximhq/bifrost/core/providers/deepseek"
@@ -5166,6 +5167,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return sgl.NewSGLProvider(config, bifrost.logger)
 	case schemas.Parasail:
 		return parasail.NewParasailProvider(config, bifrost.logger)
+	case schemas.CloudWise:
+		return cloudwise.NewCloudWiseProvider(config, bifrost.logger)
 	case schemas.Perplexity:
 		return perplexity.NewPerplexityProvider(config, bifrost.logger)
 	case schemas.Cerebras:
