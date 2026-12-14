@@ -342,7 +342,7 @@ func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id s
 // RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
 // runtime stops serving it and its record is dropped, and the records that named it follow their
 // links (see lib.Config.RemoveMCPClient). The hosted MCP server is synced whatever that returned, so
-// it lists what the runtime serves even when a re-read failed. The OAuth tokens and header
+// it lists what the runtime serves even when the removal failed. The OAuth tokens and header
 // credentials bound to the client are evicted on every exit; its callers' per-user discoveries go
 // with its record.
 func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string) error {
@@ -574,11 +574,13 @@ func (s *BifrostHTTPServer) refreshRow(ctx context.Context, kind livestore.Kind,
 }
 
 // removeRecord drops a deleted row's record from the live store without reading the database, and
-// the live store follows its links in the same refresh: the records it owns go with it (a key's or
-// model config's limits and key-scoped model configs) and the records that named it are re-read
-// (the keys and teams under a removed team or customer, with the reference cleared; the keys a
-// removed provider, MCP client or agent was granted to). The removal stands whatever the re-read
-// returns; a failed re-read is a *lib.SavedNotAppliedError.
+// the live store follows its links in the same publish: the records it owns go with it (a key's or
+// model config's limits and key-scoped model configs) and the records that named it are cleared in
+// memory as the delete left their rows, with no read (the keys and teams under a removed team or
+// customer lose the reference; the keys a removed provider, MCP client or agent was granted to lose
+// the grant). The removal reads nothing, so no read fails it: it fails when the clears would give
+// two records one unique key, the removal then being published alone, or when there is no live
+// store, and the error is a *lib.SavedNotAppliedError.
 func (s *BifrostHTTPServer) removeRecord(ctx context.Context, kind livestore.Kind, id string) error {
 	return s.refreshRows(ctx, []livestore.Ref{{Kind: kind, ID: id, Remove: true}})
 }
@@ -784,8 +786,8 @@ func (s *BifrostHTTPServer) ReloadVirtualMCP(ctx context.Context, id uint, opts 
 }
 
 // RemoveVirtualMCP drops a deleted Virtual MCP definition from memory, and the keys that were
-// assigned it are re-read in the same refresh, so their records drop its ID (see removeRecord).
-// Until a failed re-read is repaired, resolution skips an ID whose definition is gone.
+// assigned it are cleared in the same publish, with no read, so their records drop its ID (see
+// removeRecord). Resolution skips any ID whose definition memory does not hold.
 func (s *BifrostHTTPServer) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return s.removeRecord(ctx, livestore.KindVirtualMCP, registry.VirtualMCPKey(id))
 }
@@ -911,7 +913,7 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 }
 
 // RemoveTeam drops a deleted team from memory, without reading its row, with its budgets and rate
-// limit; the keys under it are re-read with the team cleared; see removeGoverned.
+// limit; the keys under it are cleared of the team in memory, with no read; see removeGoverned.
 func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindTeam, id)
 }
@@ -950,8 +952,8 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 }
 
 // RemoveCustomer drops a deleted customer from memory, without reading its row, with its budgets
-// and rate limit; the teams and keys under it are re-read with the customer cleared; see
-// removeGoverned.
+// and rate limit; the teams and keys under it are cleared of the customer in memory, with no read;
+// see removeGoverned.
 func (s *BifrostHTTPServer) RemoveCustomer(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindCustomer, id)
 }
@@ -1119,9 +1121,9 @@ func (s *BifrostHTTPServer) syncIgnoreProviderCost(provider schemas.ModelProvide
 
 // RemoveProvider makes memory and the runtime follow a provider delete the caller committed. The
 // provider's record is dropped without reading the database, and the live store follows its links
-// in the same refresh: its keys, limits and the model configs naming it go with it, and the virtual
-// keys granted it are re-read (see removeRecord). Then the runtime stops serving the provider
-// whatever the refresh returned; a failure there is returned as a
+// in the same publish: its keys, limits and the model configs naming it go with it, and the virtual
+// keys granted it are cleared of it in memory, with no read (see removeRecord). Then the runtime
+// stops serving the provider whatever the removal returned; a failure there is returned as a
 // *lib.SavedNotAppliedError, joined with the refresh's. The catalog's live models, key configs and cost
 // setting for the provider are evicted on every exit. Without the governance plugin the removal
 // stands and its absence is returned.
@@ -1273,14 +1275,13 @@ func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.M
 }
 
 // OnKeyDeleted makes memory and the runtime follow a key delete the caller committed: the key's
-// record is dropped without reading the database, and the live store follows its links, re-reading
-// the virtual keys that granted it, so the removal stands whatever the re-read returns (see
-// removeRecord). The provider's instance is then rebuilt without the key, when memory still holds
-// the provider. A failed re-read is a *lib.SavedNotAppliedError, and a failed rebuild a
-// *lib.NotAppliedError. The deleted key's live
-// entries are invalidated and the keyconfig refreshed whatever those returned, with no list-models
-// call (the remaining keys' entries stay valid), and the complexity router's semantic classifier
-// re-armed; a catalog failure is joined to the error.
+// record is dropped without reading the database, and the live store follows its links, clearing
+// the key from the virtual keys that granted it in memory, with no read (see removeRecord). The
+// provider's instance is then rebuilt without the key, when memory still holds the provider. A
+// failed removal is a *lib.SavedNotAppliedError, and a failed rebuild a *lib.NotAppliedError. The
+// deleted key's live entries are invalidated and the keyconfig refreshed whatever those returned,
+// with no list-models call (the remaining keys' entries stay valid), and the complexity router's
+// semantic classifier re-armed; a catalog failure is joined to the error.
 func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
 	if s.Config == nil {
 		return fmt.Errorf("config store not found")
@@ -1556,9 +1557,9 @@ func (s *BifrostHTTPServer) EvictCallerCaches(ctx context.Context, mode schemas.
 // dropCallerCaches drops what memory holds for one caller without reading anything: every table and
 // cache labeled with the caller (registry.CallerLabel: its MCP OAuth tokens and, for a user, its Cross
 // App Access grants, its header credentials, the gateway tokens verified for it, the logs filter data
-// built for it). A caller whose record a link re-reads keeps them: they hold what was read or verified
-// for it, which a change to another record leaves as it was, and each request checks access against
-// the record. Other modes hold nothing per caller.
+// built for it). A caller whose record a link re-reads or clears keeps them: they hold what was read
+// or verified for it, which a change to another record leaves as it was, and each request checks
+// access against the record. Other modes hold nothing per caller.
 func (s *BifrostHTTPServer) dropCallerCaches(mode schemas.MCPAuthMode, identity string) {
 	if identity == "" || (mode != schemas.MCPAuthModeVK && mode != schemas.MCPAuthModeUser) {
 		return
@@ -2899,12 +2900,12 @@ func (s *BifrostHTTPServer) ReloadRelay(ctx context.Context, name string, opts .
 }
 
 // RemoveRelay makes memory follow a relay delete the handler committed: the relay's record is
-// dropped by name, reading nothing, and the keys that held a grant of it are re-read in the same
-// refresh (see removeRecord); then the runtime follows the record, which stops serving the relay. The record goes first, so an endpoint a rebuild built from it before it
-// went is removed too. Once the record is gone, a failed re-read is returned as a
-// *lib.SavedNotAppliedError. Without a relay runtime (before the client is built) the record is
-// dropped all the same, and errRelaysNotInitialized, joined to any re-read failure, says no endpoint
-// followed.
+// dropped by name, reading nothing, and the keys that held a grant of it are cleared of it in the
+// same publish, with no read (see removeRecord); then the runtime follows the record, which stops
+// serving the relay. The record goes first, so an endpoint a rebuild built from it before it went is
+// removed too. A failed removal is returned as a *lib.SavedNotAppliedError. Without a relay runtime
+// (before the client is built) the record is dropped all the same, and errRelaysNotInitialized,
+// joined to any removal failure, says no endpoint followed.
 func (s *BifrostHTTPServer) RemoveRelay(ctx context.Context, name string) error {
 	err := s.removeRecord(ctx, livestore.KindRelay, name)
 	if !s.hasClientAndConfigStore() {
@@ -2961,12 +2962,11 @@ func (s *BifrostHTTPServer) ReloadAgentRegistration(ctx context.Context, name st
 }
 
 // RemoveAgentRegistration drops a deleted registration's record by name, reading nothing, and the
-// records that held a grant of the agent are re-read in the same refresh (see removeRecord); then
-// the runtime follows the record, which retires it. The record goes
-// first, so a rebuild that read it before it went is retired too. The removal stands whatever the
-// re-read returns; a failed re-read is a *lib.SavedNotAppliedError. Before the client is built the
-// record is dropped all the same, and errAgentGatewayNotInitialized, joined to any re-read failure,
-// says no runtime followed.
+// records that held a grant of the agent are cleared of it in the same publish, with no read (see
+// removeRecord); then the runtime follows the record, which retires it. The record goes first, so a
+// rebuild that read it before it went is retired too. A failed removal is a
+// *lib.SavedNotAppliedError. Before the client is built the record is dropped all the same, and
+// errAgentGatewayNotInitialized, joined to any removal failure, says no runtime followed.
 func (s *BifrostHTTPServer) RemoveAgentRegistration(ctx context.Context, name string) error {
 	err := s.removeRecord(ctx, livestore.KindAgent, name)
 	if !s.hasClientAndConfigStore() {

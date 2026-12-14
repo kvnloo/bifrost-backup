@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -238,18 +239,131 @@ type StoreOption func(*storeOptions)
 // GrantReferences links a kind whose records hold a grant set to the kinds the set names:
 // providers, provider keys, MCP clients, agents, virtual MCPs, relays and relay routes. Deleting one
 // of those deletes the grant rows naming it (a relay edit that drops a route prunes it from them), so
-// removing it re-reads the records whose set names it (SetNull).
-// Records share interned grant sets, so a removal checks each set once (referencesVia).
-func GrantReferences[T any](grants func(*T) *registry.GrantSet) []Option[T] {
+// removing it clears the records whose set names it in memory (SetNull): each set they share loses
+// the removed record once (grantSetWithout), and with returns the record holding the cleared set,
+// with whatever else the delete changed on it, and the records the delete removed with the grant (a
+// provider's limits on the record, WithoutProviderLimits). with returns the record itself when the
+// set is the one it holds. Records share interned grant sets, so a removal checks each set once
+// (referencesVia).
+func GrantReferences[T any](grants func(*T) *registry.GrantSet, with func(holder *T, grants *registry.GrantSet, removed Removed) (*T, []Ref)) []Option[T] {
 	return []Option[T]{
-		referencesVia(KindProvider, grants, registry.GrantedProviders, SetNull),
-		referencesVia(KindProviderKey, grants, registry.GrantedProviderKeys, SetNull),
-		referencesVia(KindMCPClient, grants, registry.GrantedMCPClients, SetNull),
-		referencesVia(KindAgent, grants, registry.GrantedAgents, SetNull),
-		referencesVia(KindVirtualMCP, grants, registry.GrantedVirtualMCPs, SetNull),
-		referencesVia(KindRelay, grants, registry.GrantedRelays, SetNull),
-		referencesVia(KindRelayRoute, grants, registry.GrantedRelayRoutes, SetNull),
+		referencesVia(KindProvider, grants, registry.GrantedProviders, grantSetWithout, with),
+		referencesVia(KindProviderKey, grants, registry.GrantedProviderKeys, grantSetWithout, with),
+		referencesVia(KindMCPClient, grants, registry.GrantedMCPClients, grantSetWithout, with),
+		referencesVia(KindAgent, grants, registry.GrantedAgents, grantSetWithout, with),
+		referencesVia(KindVirtualMCP, grants, registry.GrantedVirtualMCPs, grantSetWithout, with),
+		referencesVia(KindRelay, grants, registry.GrantedRelays, grantSetWithout, with),
+		referencesVia(KindRelayRoute, grants, registry.GrantedRelayRoutes, grantSetWithout, with),
 	}
+}
+
+// grantSetWithout returns g as the delete of removed leaves an owner's grant rows: without the
+// grants that named it (the grant set's Without methods), or g itself when it names none.
+func grantSetWithout(g *registry.GrantSet, removed Removed) *registry.GrantSet {
+	switch removed.Kind {
+	case KindProvider:
+		return g.WithoutProvider(removed.ID)
+	case KindProviderKey:
+		return g.WithoutKey(removed.ID)
+	case KindMCPClient:
+		return g.WithoutMCPClient(removed.ID, uint(rowIDNumber(removed.RowID)))
+	case KindAgent:
+		return g.WithoutAgent(removed.ID)
+	case KindVirtualMCP:
+		return g.WithoutVirtualMCP(uint(rowIDNumber(removed.ID)))
+	case KindRelay:
+		return g.WithoutRelay(removed.ID)
+	case KindRelayRoute:
+		relay, route, _ := strings.Cut(removed.ID, "\x00")
+		return g.WithoutRelayRoute(relay, route)
+	}
+	return g
+}
+
+// rowIDNumber parses a numeric ID, 0 for "" or one that does not parse.
+func rowIDNumber(id string) uint64 {
+	n, err := strconv.ParseUint(id, 10, strconv.IntSize)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// rowIDString is a row ID as a record's RowID names it: "" for 0, a record with no row.
+func rowIDString(id uint) string {
+	if id == 0 {
+		return ""
+	}
+	return strconv.FormatUint(uint64(id), 10)
+}
+
+// WithoutProviderLimits returns limits without the provider's, as its delete deletes the owner's
+// provider configs for it, and the budgets and rate limits those configs held, for the removal to
+// drop. A nil list stays nil.
+func WithoutProviderLimits(limits []registry.ProviderLimit, provider string) ([]registry.ProviderLimit, []Ref) {
+	if limits == nil {
+		return nil, nil
+	}
+	kept := make([]registry.ProviderLimit, 0, len(limits))
+	var drop []Ref
+	for _, l := range limits {
+		if l.Provider != provider {
+			kept = append(kept, l)
+			continue
+		}
+		for _, id := range l.BudgetIDs {
+			drop = append(drop, Ref{Kind: KindBudget, ID: id, Remove: true})
+		}
+		if l.RateLimitID != "" {
+			drop = append(drop, Ref{Kind: KindRateLimit, ID: l.RateLimitID, Remove: true})
+		}
+	}
+	return kept, drop
+}
+
+// keyWithGrants returns k holding grants, as the delete of removed left it: a provider's delete
+// also deletes the key's provider configs for it, with the budgets and rate limits they held.
+func keyWithGrants(k *registry.VirtualKey, grants *registry.GrantSet, removed Removed) (*registry.VirtualKey, []Ref) {
+	if grants == k.Grants {
+		return k, nil
+	}
+	next := *k
+	next.Grants = grants
+	var drop []Ref
+	if removed.Kind == KindProvider {
+		next.ProviderLimits, drop = WithoutProviderLimits(k.ProviderLimits, removed.ID)
+	}
+	return &next, drop
+}
+
+// teamWithoutCustomer clears t's customer: a customer's delete nulls customer_id on its teams.
+func teamWithoutCustomer(t *registry.Team, removed Removed) (*registry.Team, []Ref) {
+	if t.CustomerID != removed.ID {
+		return t, nil
+	}
+	next := *t
+	next.CustomerID = ""
+	return &next, nil
+}
+
+// keyWithoutTeam clears k's team: a team's delete nulls team_id on its keys.
+func keyWithoutTeam(k *registry.VirtualKey, removed Removed) (*registry.VirtualKey, []Ref) {
+	if k.TeamID != removed.ID {
+		return k, nil
+	}
+	next := *k
+	next.TeamID = ""
+	return &next, nil
+}
+
+// keyWithoutCustomer clears k's customer: a customer's delete nulls customer_id on its keys.
+func keyWithoutCustomer(k *registry.VirtualKey, removed Removed) (*registry.VirtualKey, []Ref) {
+	if k.CustomerID != removed.ID {
+		return k, nil
+	}
+	next := *k
+	next.CustomerID = ""
+	return &next, nil
 }
 
 // ModelConfigScope makes the model configs of scope children of parent's records, which the
@@ -344,14 +458,17 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		ID:   registry.ProviderName,
 		Page: registry.ProvidersPage,
 		ByID: registry.ProvidersByName,
-	}); err != nil {
+	}, RowID(func(p *registry.Provider) string { return rowIDString(p.RowID) })); err != nil {
 		return nil, err
 	}
 	if c.ProviderKeys, err = s.Register(KindProviderKey, []Kind{KindProvider}, Loader[registry.ProviderKey]{
 		ID:   registry.ProviderKeyID,
 		Page: registry.ProviderKeysPage,
 		ByID: registry.ProviderKeysByID,
-	}, ChildOf(KindProvider, registry.ProviderKeyProvider, registry.ProviderKeysByProviders, Cascade)); err != nil {
+	},
+		ChildOf(KindProvider, registry.ProviderKeyProvider, registry.ProviderKeysByProviders, Cascade),
+		RowID(func(k *registry.ProviderKey) string { return rowIDString(k.RowID) }),
+	); err != nil {
 		return nil, err
 	}
 	if c.MCPClients, err = s.Register(KindMCPClient, nil, Loader[registry.MCPClient]{
@@ -361,6 +478,7 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	},
 		UniqueIndex(registry.MCPClientByName, registry.MCPClientName),
 		UniqueIndex(registry.MCPClientBySlug, registry.MCPClientSlug),
+		RowID(func(c *registry.MCPClient) string { return rowIDString(c.RowID) }),
 	); err != nil {
 		return nil, err
 	}
@@ -531,7 +649,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		Page: registry.TeamsPage,
 		ByID: registry.TeamsByID,
 	},
-		ChildOf(KindCustomer, registry.TeamCustomerID, registry.TeamsByCustomers, SetNull),
+		ChildOf(KindCustomer, registry.TeamCustomerID, registry.TeamsByCustomers, SetNull(teamWithoutCustomer)),
 	); err != nil {
 		return err
 	}
@@ -541,10 +659,10 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		MultiIndex(registry.VirtualKeyByCreator, func(k *registry.VirtualKey) []string { return []string{registry.VirtualKeyCreator(k)} }),
 		MultiIndex(registry.VirtualKeyByBusinessUnit, func(k *registry.VirtualKey) []string { return []string{registry.VirtualKeyBusinessUnitID(k)} }),
 		ReadInBatches[registry.VirtualKey](DefaultReadBatch),
-		ChildIDsOf(KindTeam, registry.VirtualKeyTeamID, registry.VirtualKeyIDsByTeams, SetNull),
-		ChildIDsOf(KindCustomer, registry.VirtualKeyCustomerID, registry.VirtualKeyIDsByCustomers, SetNull),
+		ChildIDsOf(KindTeam, registry.VirtualKeyTeamID, registry.VirtualKeyIDsByTeams, SetNull(keyWithoutTeam)),
+		ChildIDsOf(KindCustomer, registry.VirtualKeyCustomerID, registry.VirtualKeyIDsByCustomers, SetNull(keyWithoutCustomer)),
 		Interns(c.grantSets, func(k *registry.VirtualKey) **registry.GrantSet { return &k.Grants }),
-	}, GrantReferences(func(k *registry.VirtualKey) *registry.GrantSet { return k.Grants })...)
+	}, GrantReferences(func(k *registry.VirtualKey) *registry.GrantSet { return k.Grants }, keyWithGrants)...)
 	if c.VirtualKeys, err = s.Register(KindVirtualKey, []Kind{KindBudget, KindRateLimit, KindTeam, KindCustomer, KindVirtualMCP}, Loader[registry.VirtualKey]{
 		ID:   registry.VirtualKeyID,
 		Page: registry.VirtualKeysPage,

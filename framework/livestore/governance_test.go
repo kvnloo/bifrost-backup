@@ -155,10 +155,10 @@ func TestRemoveOfKeyDropsWhatItHolds(t *testing.T) {
 	require.True(t, ok)
 }
 
-// TestDeleteOfTeamRereadsItsKeys checks that deleting a team and refreshing a Remove ref of it
-// re-reads its keys with their team cleared, keeps what the keys hold, and drops the team's own
+// TestDeleteOfTeamClearsTheTeamOnItsKeys checks that deleting a team and refreshing a Remove ref of
+// it clears the team on its keys in memory, keeps what the keys hold, and drops the team's own
 // budget and rate limit.
-func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
+func TestDeleteOfTeamClearsTheTeamOnItsKeys(t *testing.T) {
 	ctx := context.Background()
 	store := governanceDB(t)
 	s := loadedGovernance(t, store.DB())
@@ -174,7 +174,7 @@ func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
 	for _, id := range []string{"vk-1", "vk-2"} {
 		k, ok := cols.VirtualKeys.Get(id)
 		require.True(t, ok, "%s stays", id)
-		require.Empty(t, k.TeamID, "%s is re-read with its team cleared", id)
+		require.Empty(t, k.TeamID, "%s is kept with its team cleared", id)
 	}
 	require.Empty(t, cols.VirtualKeys.List(ParentIndex(KindTeam), "team-1"), "no key is indexed under the team")
 	_, ok = cols.Budgets.Get("b-team")
@@ -185,6 +185,159 @@ func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
 	require.True(t, ok, "the keys' own budgets stay")
 	_, ok = cols.RateLimits.Get("rl-vk")
 	require.True(t, ok)
+}
+
+// heldRecords returns every record c holds, keyed by id.
+func heldRecords[T any](c *Collection[T], id func(*T) string) map[string]*T {
+	out := make(map[string]*T)
+	c.Range(func(r *T) bool {
+		out[id(r)] = r
+		return true
+	})
+	return out
+}
+
+// heldIDs returns the IDs of every record c holds.
+func heldIDs[T any](c *Collection[T], id func(*T) string) []string {
+	var out []string
+	c.Range(func(r *T) bool {
+		out = append(out, id(r))
+		return true
+	})
+	return out
+}
+
+// requireMemoryMatchesALoad fails unless the virtual keys and teams s holds are, field for field,
+// the records a load of db builds, and s holds the budgets and rate limits that load holds: the
+// records a removal cleared in memory are what their loader builds from the rows the delete left.
+func requireMemoryMatchesALoad(t *testing.T, step string, s *Store, db *gorm.DB) {
+	t.Helper()
+	fresh := loadedGovernance(t, db).Collections
+	cols := s.Collections
+	require.Equal(t, heldRecords(fresh.VirtualKeys, registry.VirtualKeyID), heldRecords(cols.VirtualKeys, registry.VirtualKeyID), "%s: virtual keys", step)
+	require.Equal(t, heldRecords(fresh.Teams, registry.TeamID), heldRecords(cols.Teams, registry.TeamID), "%s: teams", step)
+	budgetID := func(b *registry.Budget) string { return b.ID }
+	rateLimitID := func(r *registry.RateLimit) string { return r.ID }
+	require.ElementsMatch(t, heldIDs(fresh.Budgets, budgetID), heldIDs(cols.Budgets, budgetID), "%s: budgets", step)
+	require.ElementsMatch(t, heldIDs(fresh.RateLimits, rateLimitID), heldIDs(cols.RateLimits, rateLimitID), "%s: rate limits", step)
+}
+
+// TestRemovalsLeaveTheRecordsLinkedToThemAsTheirLoaderReadsTheRows deletes, one at a time through
+// the config store, every kind a virtual key's grants or a team or key's references name, and
+// refreshes a Remove ref of each: after each, every key and team memory holds, cleared in memory
+// with no read, equals the record a load of the rows the delete left builds, its grant set
+// included, and memory holds the same budgets and rate limits.
+func TestRemovalsLeaveTheRecordsLinkedToThemAsTheirLoaderReadsTheRows(t *testing.T) {
+	ctx := context.Background()
+	store := governanceDB(t)
+	db := store.DB()
+	create := func(rows ...any) {
+		t.Helper()
+		for _, row := range rows {
+			require.NoError(t, db.Omit(clause.Associations).Create(row).Error)
+		}
+	}
+	ref := func(s string) *string { return &s }
+	requests := int64(5)
+	window := "1m"
+
+	openai, anthropic := &tables.TableProvider{Name: "openai"}, &tables.TableProvider{Name: "anthropic"}
+	create(openai, anthropic)
+	providerKey := func(provider *tables.TableProvider, id string) *tables.TableKey {
+		return &tables.TableKey{Name: id, KeyID: id, ProviderID: provider.ID, Provider: provider.Name, Value: *schemas.NewSecretVar("sk-" + id), Models: schemas.WhiteList{"*"}}
+	}
+	key1, key2, keyA := providerKey(openai, "key-1"), providerKey(openai, "key-2"), providerKey(anthropic, "key-a")
+	create(key1, key2, keyA)
+	var pc1 tables.TableVirtualKeyProviderConfig
+	require.NoError(t, db.Where("virtual_key_id = ?", "vk-1").First(&pc1).Error)
+	create(&tables.TableRateLimit{ID: "rl-pc2", RequestMaxLimit: &requests, RequestResetDuration: &window})
+	pc2 := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-2", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, RateLimitID: ref("rl-pc2")}
+	pc3 := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-2", Provider: "anthropic", AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}
+	create(pc2, pc3)
+	create(
+		&tables.TableVirtualKeyProviderConfigKey{TableVirtualKeyProviderConfigID: pc1.ID, TableKeyID: key1.ID},
+		&tables.TableVirtualKeyProviderConfigKey{TableVirtualKeyProviderConfigID: pc1.ID, TableKeyID: key2.ID},
+		&tables.TableVirtualKeyProviderConfigKey{TableVirtualKeyProviderConfigID: pc2.ID, TableKeyID: key2.ID},
+	)
+	create(
+		&tables.TableCustomer{ID: "cust-1", Name: "Acme"},
+		&tables.TableTeam{ID: "team-2", Name: "Apps", CustomerID: ref("cust-1")},
+		&tables.TableVirtualKey{ID: "vk-3", Name: "three", Value: *schemas.NewSecretVar("sk-3"), CustomerID: ref("cust-1")},
+	)
+	client := &tables.TableMCPClient{ClientID: "mcp-1", Name: "mcp_one", EndpointSlug: "mcp-one", ConnectionType: string(schemas.MCPConnectionTypeHTTP), ConnectionString: schemas.NewSecretVar("https://mcp.example/mcp")}
+	other := &tables.TableMCPClient{ClientID: "mcp-2", Name: "mcp_two", EndpointSlug: "mcp-two", ConnectionType: string(schemas.MCPConnectionTypeHTTP), ConnectionString: schemas.NewSecretVar("https://mcp2.example/mcp")}
+	create(client, other)
+	virtualMCP := &tables.TableVirtualMCP{Name: "tools", EndpointSlug: "tools", Enabled: true}
+	create(virtualMCP)
+	create(
+		&tables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-2", MCPClientID: client.ID, ToolsToExecute: schemas.WhiteList{"*"}},
+		&tables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-2", MCPClientID: other.ID, ToolsToExecute: schemas.WhiteList{"search"}},
+		&tables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-3", MCPClientID: client.ID, ToolsToExecute: schemas.WhiteList{"*"}},
+		&tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true},
+		&tables.TableVirtualKeyAgentGrant{VirtualKeyID: "vk-2", AgentName: "planner"},
+		&tables.TableVirtualKeyVirtualMCP{VirtualMCPID: virtualMCP.ID, VirtualKeyID: "vk-2"},
+	)
+	relay := func(name string, paths ...string) *schemas.RelayConfig {
+		cfg := &schemas.RelayConfig{
+			Name: name, BaseURL: "https://" + name + ".example.com",
+			Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
+			Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-" + name)},
+		}
+		for _, path := range paths {
+			cfg.Routes = append(cfg.Routes, schemas.RelayRouteConfig{Method: "POST", Path: path})
+		}
+		require.NoError(t, store.CreateRelay(ctx, cfg, ""))
+		return cfg
+	}
+	stripe := relay("stripe", "/v1/charges", "/v1/refunds")
+	relay("github", "/repos/**")
+	create(
+		&tables.TableVirtualKeyRelayGrant{VirtualKeyID: "vk-2", RelayName: "stripe", Routes: schemas.WhiteList{stripe.Routes[0].ID, stripe.Routes[1].ID}},
+		&tables.TableVirtualKeyRelayGrant{VirtualKeyID: "vk-2", RelayName: "github", Routes: schemas.WhiteList{"*"}},
+		&tables.TableVirtualKeyRelayGrant{VirtualKeyID: "vk-3", RelayName: "stripe", Routes: schemas.WhiteList{stripe.Routes[1].ID}},
+	)
+
+	s := loadedGovernance(t, db)
+	requireMemoryMatchesALoad(t, "the load", s, db)
+	remove := func(step string, kind Kind, id string) {
+		t.Helper()
+		queries := countQueries(t, db)
+		require.NoError(t, s.Refresh(ctx, []Ref{{Kind: kind, ID: id, Remove: true}}), step)
+		require.Empty(t, queries(), "%s: the removal reads nothing", step)
+		requireMemoryMatchesALoad(t, step, s, db)
+	}
+
+	require.NoError(t, store.DeleteProviderKey(ctx, "openai", "key-2"))
+	remove("a provider key's delete", KindProviderKey, "key-2")
+	k, _ := s.Collections.VirtualKeys.Get("vk-2")
+	require.Equal(t, schemas.WhiteList{}, k.Grants.Providers[0].KeyIDs, "fixture check: the grant listing only key-2 is left listing none")
+
+	require.NoError(t, store.DeleteMCPClientConfig(ctx, "mcp-1"))
+	remove("an MCP client's delete", KindMCPClient, "mcp-1")
+	require.NoError(t, store.DeleteAgentRegistration(ctx, "planner"))
+	remove("an agent's delete", KindAgent, "planner")
+	require.NoError(t, store.DeleteVirtualMCP(ctx, virtualMCP.ID))
+	remove("a virtual MCP's delete", KindVirtualMCP, registry.VirtualMCPKey(virtualMCP.ID))
+
+	stripe.Routes = stripe.Routes[:1]
+	require.NoError(t, store.UpdateRelay(ctx, stripe, ""))
+	queries := countQueries(t, db)
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindRelay, ID: "stripe"}}), "a relay save that drops a route")
+	require.Zero(t, queries()["governance_virtual_keys"], "a relay save that drops a route reads no key")
+	requireMemoryMatchesALoad(t, "a relay save that drops a route", s, db)
+	k, _ = s.Collections.VirtualKeys.Get("vk-3")
+	require.NotContains(t, registry.GrantedRelays(k.Grants), "stripe", "fixture check: the grant left naming no route is gone")
+
+	require.NoError(t, store.DeleteRelay(ctx, "github"))
+	remove("a relay's delete", KindRelay, "github")
+	require.NoError(t, store.DeleteProvider(ctx, "openai"))
+	remove("a provider's delete", KindProvider, "openai")
+	_, ok := s.Collections.Budgets.Get("b-pc")
+	require.False(t, ok, "fixture check: the budget of the key's provider config for the deleted provider goes")
+	require.NoError(t, store.DeleteCustomer(ctx, "cust-1"))
+	remove("a customer's delete", KindCustomer, "cust-1")
+	require.NoError(t, store.DeleteTeam(ctx, "team-1"))
+	remove("a team's delete", KindTeam, "team-1")
 }
 
 // TestLimitOwnersFlagUnheldLimits checks that a store built with LimitOwners reads the owners a

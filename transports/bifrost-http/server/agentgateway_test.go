@@ -331,11 +331,11 @@ func TestAnAgentRemovedWhileARebuildRunsIsNotServed(t *testing.T) {
 	}
 }
 
-// TestRemoveAgentRegistrationRetiresTheAgent checks that removing a deleted registration retires its
-// runtime and drops its record, and that when a key that granted the agent cannot be re-read the
-// record still goes and the runtime is still retired, the key keeps its previous record, and the
-// error says the delete is saved but not loaded.
-func TestRemoveAgentRegistrationRetiresTheAgent(t *testing.T) {
+// TestRemoveAgentRegistrationRetiresTheAgentAndClearsItsGrants checks that removing a deleted
+// registration retires its runtime and drops its record without reading the registration, and that
+// with the virtual key table unreadable the removal still succeeds, retires the runtime, drops the
+// record and clears the agent from the key that granted it, in memory and with no read of the key.
+func TestRemoveAgentRegistrationRetiresTheAgentAndClearsItsGrants(t *testing.T) {
 	ctx := context.Background()
 	config := agentGatewayTestConfig(t)
 	s := agentGatewayTestServer(t, config)
@@ -372,22 +372,23 @@ func TestRemoveAgentRegistrationRetiresTheAgent(t *testing.T) {
 	registrationReads.Store(0)
 	err := s.RemoveAgentRegistration(shortDeadline(t), "beta")
 	reads.left.Store(0)
+	require.NoError(t, err, "the removal reads no key, so the unreadable key table does not fail it")
 	require.Zero(t, registrationReads.Load(), "the removal reads no registration row")
-	require.Error(t, err)
-	require.True(t, lib.IsSavedNotApplied(err), "the delete is saved but not loaded: %v", err)
+	require.Zero(t, reads.failed.Load(), "the removal reads no key row")
 	_, ok = config.LiveStore.Collections.Agents.Get("beta")
-	require.False(t, ok, "the record is dropped whatever the key's re-read returns")
+	require.False(t, ok, "the record is dropped")
 	_, ok = s.Client.AgentProtocolHandler("beta")
-	require.False(t, ok, "the runtime is retired whatever the key's re-read returns")
+	require.False(t, ok, "the runtime is retired")
 	key, ok := config.LiveStore.Collections.VirtualKeys.Get("vk-1")
-	require.True(t, ok)
-	require.Equal(t, []string{"beta"}, registry.GrantedAgents(key.Grants), "the key keeps its previous record")
+	require.True(t, ok, "the key that granted the agent stays in memory")
+	require.Empty(t, registry.GrantedAgents(key.Grants), "the key is cleared of the agent in memory")
 }
 
 // TestAgentChangesReachMemoryBeforeTheAgentRuntimeIsBuilt checks a registration change applied
 // before the agent runtime is built: the record still follows the row (a reload loads it, a removal
-// drops it and re-reads the keys that granted the agent), so the runtime built afterwards from the
-// account serves what the database holds, and each call still says the runtime did not follow.
+// drops it and clears it from the keys that granted the agent), so the runtime built afterwards
+// from the account serves what the database holds, and each call still says the runtime did not
+// follow.
 func TestAgentChangesReachMemoryBeforeTheAgentRuntimeIsBuilt(t *testing.T) {
 	ctx := context.Background()
 	config := agentGatewayTestConfig(t)
@@ -411,7 +412,7 @@ func TestAgentChangesReachMemoryBeforeTheAgentRuntimeIsBuilt(t *testing.T) {
 	require.False(t, ok, "the record is dropped before the runtime exists")
 	key, ok := config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 	require.True(t, ok)
-	require.Empty(t, registry.GrantedAgents(key.Grants), "the key that granted the agent is re-read")
+	require.Empty(t, registry.GrantedAgents(key.Grants), "the key that granted the agent is cleared of it")
 
 	buildAgentClient(t, s)
 	_, ok = s.Client.AgentProtocolHandler("alpha")

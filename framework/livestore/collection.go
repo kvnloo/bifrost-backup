@@ -37,19 +37,87 @@ type Change[T any] struct {
 	Old, New *T
 }
 
-// OnDelete says what removing a parent does to its children, as a foreign key does.
-type OnDelete int
+// OnDelete says what removing a parent does to the records linked to it, as a foreign key does:
+// Cascade removes them, and SetNull keeps them with the reference cleared. It is not comparable.
+type OnDelete struct {
+	// clear is a SetNull link's func(*T, Removed) (*T, []Ref); nil for Cascade.
+	clear any
+	_     [0]func()
+}
 
-const (
-	// Cascade removes the children with the parent.
-	Cascade OnDelete = iota
-	// SetNull keeps the children and re-reads them, since their reference was cleared.
-	SetNull
-)
+// Cascade removes the linked records with the parent.
+var Cascade = OnDelete{}
+
+// SetNull keeps the linked records, as a foreign key that nulls its column does, and changes them
+// in memory with no read: clear returns the record as the database delete leaves it (next) and the
+// records that delete removed with the reference (drop), which go as Remove refs with their
+// Cascade children. A clear that returns nil for next removes the record. Nothing reads the row to
+// correct a clear, so it mirrors the delete exactly and builds what the record's loader builds.
+// Register fails when clear is nil or takes another kind's records.
+func SetNull[T any](clear func(holder *T, removed Removed) (next *T, drop []Ref)) OnDelete {
+	return OnDelete{clear: clear}
+}
+
+// cascades reports whether the link removes its records with their parent.
+func (o OnDelete) cascades() bool { return o.clear == nil }
+
+// Removed is a removed record as the records linked to it see it: its kind, its ID, and its row ID
+// when its kind declares one (RowID), "" otherwise or when memory holds no record for it.
+// A clear that finds an entry with another row ID leaves it: it names a record created again
+// under the same ID.
+type Removed struct {
+	Kind  Kind
+	ID    string
+	RowID string
+}
+
+// clearFunc is a SetNull link's clear for records of any kind: it returns the cleared record, nil
+// to remove it, and the records to remove with it. memo lives for one removal, so a link whose
+// records share parts clears each part once.
+type clearFunc func(rec any, removed Removed, memo map[any]any) (next any, drop []Ref)
+
+// clearOf turns a link's OnDelete into its clearFunc, nil for Cascade. It fails when SetNull was
+// given no clear, or one for another kind's records.
+func (c *Collection[T]) clearOf(parent Kind, o OnDelete) (clearFunc, error) {
+	if o.cascades() {
+		return nil, nil
+	}
+	clear, ok := o.clear.(func(*T, Removed) (*T, []Ref))
+	if !ok {
+		return nil, fmt.Errorf("livestore: the SetNull of %q's link to %q clears another kind's records", c.kind, parent)
+	}
+	if clear == nil {
+		return nil, fmt.Errorf("livestore: the SetNull of %q's link to %q has no clear", c.kind, parent)
+	}
+	return func(rec any, removed Removed, _ map[any]any) (any, []Ref) {
+		next, drop := clear(rec.(*T), removed)
+		if next == nil {
+			return nil, drop
+		}
+		return next, drop
+	}, nil
+}
+
+// RowID declares the row ID of the kind's records: the database's own key for the row, which a
+// record created again under the same ID never reuses, as a provider's name or a key's or a
+// client's ID can be. A removal tells the records linked to the removed record its row ID
+// (Removed.RowID), so an entry naming another row of it stays; and a refresh that reads a record
+// under the same ID with another row ID reads again the records its References links find, since a
+// record naming it by ID alone may already name the new row. rowID returns "" for a record with
+// no row, such as one config.json declares.
+func RowID[T any](rowID func(*T) string) Option[T] {
+	return optionFunc[T](func(c *Collection[T]) error {
+		if rowID == nil {
+			return fmt.Errorf("livestore: RowID of %q has no function", c.kind)
+		}
+		c.rowID = rowID
+		return nil
+	})
+}
 
 // Option configures a collection at registration: UniqueIndex, MultiIndex, ChildOf, ChildIDsOf,
-// References, ReferencesByIndex, ReadInBatches, ShareIDs, WithNegativeTTL and Interns make one. An
-// invalid option returns an error, and Register stops there and returns it.
+// References, ReferencesByIndex, RowID, ReadInBatches, ShareIDs, WithNegativeTTL and Interns make
+// one. An invalid option returns an error, and Register stops there and returns it.
 type Option[T any] interface{ applyCollection(*Collection[T]) error }
 
 // optionFunc is an Option that sets up the collection itself.
@@ -76,6 +144,7 @@ type Collection[T any] struct {
 	negTTL   time.Duration
 	batch    int // the most IDs one Loader.ByID call is given, 0 for no limit (ReadInBatches)
 	share    func(rec *T, shared func(kind Kind, id string) string)
+	rowID    func(*T) string // the record's row ID (RowID), nil when the kind declares none
 	negative *Table[string, struct{}]
 	reads    readGroup
 
@@ -124,7 +193,11 @@ func (s *Store) Register[T any](kind Kind, dependsOn []Kind, load Loader[T], opt
 		if c.batch > 0 && pl.byParent != nil {
 			return nil, fmt.Errorf("livestore: %q reads in batches, so its link to %q must be declared with ChildIDsOf: a ChildOf read returns records outside the batches", kind, pl.parent)
 		}
-		links = append(links, c.childHandle(pl))
+		h, err := c.childHandle(pl)
+		if err != nil {
+			return nil, err
+		}
+		links = append(links, h)
 	}
 	for _, rl := range c.refs {
 		h, err := c.refHandle(rl)
@@ -170,8 +243,8 @@ func MultiIndex[T any](name string, keys func(*T) []string) Option[T] {
 // read, is not published, and is dropped when held. A held child
 // byParent no longer returns is read by ID: it is dropped when its row is gone, or names no
 // parent on a Cascade link, and kept otherwise, as when the
-// row moved to another parent. Removing a parent removes its children (Cascade) or re-reads them
-// (SetNull). ChildOf does not order kinds; dependsOn does. It indexes the children by parent
+// row moved to another parent. Removing a parent removes its children (Cascade) or clears them in
+// memory (SetNull). ChildOf does not order kinds; dependsOn does. It indexes the children by parent
 // under ParentIndex(parent).
 func ChildOf[T any](parent Kind, parentID func(*T) string, byParent func(ctx context.Context, db *gorm.DB, parentIDs []string) ([]*T, error), onDelete OnDelete) Option[T] {
 	return optionFunc[T](func(c *Collection[T]) error {
@@ -207,10 +280,8 @@ func ChildIDsOf[T any](parent Kind, parentID func(*T) string, childIDs func(ctx 
 
 // References declares that records of this kind name records of parent, as a foreign key with
 // onDelete does: names lists the parents a record names, and may list several. Removing a parent
-// removes the records naming it (Cascade), or re-reads them (SetNull), in the removal's refresh
-// and with its options, as ChildOf does; a SetNull record whose row is gone is removed, and one
-// whose read fails keeps its record and the refresh returns the error, with the removal already
-// published. Unlike ChildOf, refreshing a parent reads nothing for this link, and refreshing a
+// removes the records naming it (Cascade), or clears them in memory (SetNull), in the removal's
+// own publish, as ChildOf does. Unlike ChildOf, refreshing a parent reads nothing for this link, and refreshing a
 // record does not lock the parents it names: it suits a parent many records name, whose refresh
 // must not re-read them and whose removal is rare. The records naming a parent are found by
 // reading every record of the collection once per removal, which costs no memory;
@@ -229,13 +300,39 @@ func References[T any](parent Kind, names func(*T) []string, onDelete OnDelete) 
 	})
 }
 
-// referencesVia is References for records that name their parents through a part many records
-// share, such as an interned value: part returns the record's part, nil for none, and names lists
-// the parents a part names. A removal's read of the collection checks each part once.
-func referencesVia[T, P any](parent Kind, part func(*T) *P, names func(*P) []string, onDelete OnDelete) Option[T] {
+// referencesVia is a SetNull References for records that name their parents through a part many
+// records share, such as an interned value: part returns the record's part, nil for none, and names
+// lists the parents a part names. A removal's read of the collection checks each part once, and
+// clears each part once: clearPart returns the part without the removed parent, and with returns
+// the record holding the cleared part, nil to remove it, and the records the delete removed with
+// it.
+func referencesVia[T, P any](parent Kind, part func(*T) *P, names func(*P) []string, clearPart func(*P, Removed) *P, with func(holder *T, part *P, removed Removed) (*T, []Ref)) Option[T] {
 	return optionFunc[T](func(c *Collection[T]) error {
 		if part == nil || names == nil {
 			return fmt.Errorf("livestore: reference of %q to %q has no names", c.kind, parent)
+		}
+		if clearPart == nil || with == nil {
+			return fmt.Errorf("livestore: reference of %q to %q has no clear", c.kind, parent)
+		}
+		// token tells this link's cleared parts apart from another link's in a removal's memo.
+		token := new(byte)
+		clear := func(rec any, removed Removed, memo map[any]any) (any, []Ref) {
+			holder := rec.(*T)
+			var cleared *P
+			if p := part(holder); p != nil {
+				key := viaKey[P]{token: token, part: p, removed: removed}
+				if v, ok := memo[key]; ok {
+					cleared = v.(*P)
+				} else {
+					cleared = clearPart(p, removed)
+					memo[key] = cleared
+				}
+			}
+			next, drop := with(holder, cleared, removed)
+			if next == nil {
+				return nil, drop
+			}
+			return next, drop
 		}
 		match := func(want map[string]struct{}) func(*T) bool {
 			seen := make(map[*P]bool)
@@ -252,9 +349,17 @@ func referencesVia[T, P any](parent Kind, part func(*T) *P, names func(*P) []str
 				return hit
 			}
 		}
-		c.refs = append(c.refs, refLink[T]{parent: parent, match: match, onDelete: onDelete})
+		c.refs = append(c.refs, refLink[T]{parent: parent, match: match, clearVia: clear})
 		return nil
 	})
+}
+
+// viaKey is a part a referencesVia link cleared in one removal: the link's token, the part and the
+// removed parent.
+type viaKey[P any] struct {
+	token   *byte
+	part    *P
+	removed Removed
 }
 
 // namesAny reports whether names lists any of want.
@@ -290,8 +395,8 @@ const DefaultReadBatch = 1000
 
 // ReadInBatches makes the store hand this collection's Loader.ByID at most size IDs per call. It
 // splits every read by ID: a refresh and its RetryMissing and RetryErrors retries, the re-read of a
-// held child a parent's refresh no longer lists or of a removed parent's SetNull children, the
-// re-read of records holding a contested unique key, and Load. LoadAll and RefreshKind ask Page for
+// held child a parent's refresh no longer lists or of a record naming a parent found gone or created
+// again, the re-read of records holding a contested unique key, and Load. LoadAll and RefreshKind ask Page for
 // at most size rows. It is for a loader whose reads bind a parameter per record they load, so no
 // read passes the statement parameter limit however many records a refresh names. Its ChildOf links
 // are declared with ChildIDsOf, whose records come through the batched ByID; Register refuses a
@@ -536,11 +641,16 @@ func (c *Collection[T]) ForgetNegative(id string) {
 
 // childHandle adapts one ChildOf or ChildIDsOf link of c for the store. A ChildIDsOf link reads its
 // children's IDs and then their records through loadByID, so they come in the collection's batches.
-func (c *Collection[T]) childHandle(pl parentLink[T]) childHandle {
+func (c *Collection[T]) childHandle(pl parentLink[T]) (childHandle, error) {
+	clear, err := c.clearOf(pl.parent, pl.onDelete)
+	if err != nil {
+		return childHandle{}, err
+	}
 	return childHandle{
-		parent:   pl.parent,
-		child:    c,
-		onDelete: pl.onDelete,
+		parent:  pl.parent,
+		child:   c,
+		clear:   clear,
+		indexed: true,
 		byParent: func(ctx context.Context, db *gorm.DB, parentIDs []string) (map[string]any, error) {
 			if pl.childIDs != nil {
 				ids, err := pl.childIDs(ctx, db, parentIDs)
@@ -568,22 +678,61 @@ func (c *Collection[T]) childHandle(pl parentLink[T]) childHandle {
 			return false
 		},
 		childrenOf: func(parentIDs []string) []string { return c.indexed(pl.index, parentIDs) },
-	}
+		names: func(recs map[string]any, parentIDs []string) []string {
+			want := wanted(parentIDs)
+			return recordsMatching(recs, func(rec *T) bool { return namesAny([]string{pl.parentID(rec)}, want) })
+		},
+	}, nil
 }
 
 // refHandle adapts one References, referencesVia or ReferencesByIndex link of c for the store. It fails when a
 // ReferencesByIndex link names an index c does not have.
 func (c *Collection[T]) refHandle(rl refLink[T]) (childHandle, error) {
-	h := childHandle{parent: rl.parent, child: c, onDelete: rl.onDelete, removalOnly: true}
+	clear := rl.clearVia
+	if clear == nil {
+		var err error
+		if clear, err = c.clearOf(rl.parent, rl.onDelete); err != nil {
+			return childHandle{}, err
+		}
+	}
+	h := childHandle{parent: rl.parent, child: c, clear: clear, removalOnly: true}
 	if rl.index != "" {
 		if _, ok := c.indexes[rl.index]; !ok {
 			return childHandle{}, fmt.Errorf("livestore: reference of %q to %q names index %q, which %q does not have", c.kind, rl.parent, rl.index, c.kind)
 		}
+		h.indexed = true
 		h.childrenOf = func(parentIDs []string) []string { return c.indexed(rl.index, indexKeys(parentIDs, rl.key)) }
+		h.names = func(recs map[string]any, parentIDs []string) []string {
+			want := wanted(indexKeys(parentIDs, rl.key))
+			return recordsMatching(recs, func(rec *T) bool { return namesAny(c.indexes[rl.index].keys(rec), want) })
+		}
 		return h, nil
 	}
 	h.childrenOf = func(parentIDs []string) []string { return c.naming(rl.match, parentIDs) }
+	h.names = func(recs map[string]any, parentIDs []string) []string {
+		return recordsMatching(recs, rl.match(wanted(parentIDs)))
+	}
 	return h, nil
+}
+
+// recordsMatching returns the IDs of those of recs, records of T by ID, for which match holds.
+func recordsMatching[T any](recs map[string]any, match func(*T) bool) []string {
+	var ids []string
+	for id, rec := range recs {
+		if match(rec.(*T)) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// wanted is the set of ids a link's matcher takes.
+func wanted(ids []string) map[string]struct{} {
+	want := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		want[id] = struct{}{}
+	}
+	return want
 }
 
 // indexKeys turns parent IDs into their keys in an index through key, or returns them as they are
@@ -624,11 +773,7 @@ func (c *Collection[T]) naming(match func(want map[string]struct{}) func(*T) boo
 	if len(parentIDs) == 0 {
 		return nil
 	}
-	want := make(map[string]struct{}, len(parentIDs))
-	for _, id := range parentIDs {
-		want[id] = struct{}{}
-	}
-	names := match(want)
+	names := match(wanted(parentIDs))
 	var ids []string
 	c.records.each(func(id string, rec *T) bool {
 		if names(rec) {
@@ -750,6 +895,14 @@ func (c *Collection[T]) heldID(id string) (string, bool) {
 
 // idOf returns the primary key of a record held as any.
 func (c *Collection[T]) idOf(v any) string { return c.loader.ID(v.(*T)) }
+
+// rowIDOf returns v's row ID (RowID), "" when the kind declares none.
+func (c *Collection[T]) rowIDOf(v any) string {
+	if c.rowID == nil {
+		return ""
+	}
+	return c.rowID(v.(*T))
+}
 
 // putAll publishes the records in ups in the order of ids, keeping the stored pointer of a record
 // that did not change, and returns what changed. It writes every record and adds its index keys
@@ -923,13 +1076,15 @@ type parentLink[T any] struct {
 
 // refLink is one References, referencesVia or ReferencesByIndex declaration: match builds, for
 // one read of the collection, a test of whether a record names any of the wanted parents, or index
-// finds the records naming a parent under the key key gives its ID.
+// finds the records naming a parent under the key key gives its ID. A referencesVia link clears
+// through clearVia, the others through onDelete.
 type refLink[T any] struct {
 	parent   Kind
 	match    func(want map[string]struct{}) func(*T) bool
 	index    string
 	key      func(parentID string) string
 	onDelete OnDelete
+	clearVia clearFunc
 }
 
 // keyIndex maps keys to the records under them. A key with one record holds just its pointer; in a

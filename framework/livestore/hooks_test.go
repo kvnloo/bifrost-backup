@@ -183,9 +183,10 @@ func TestRemoveRefsAloneCallAfterRemoveWithTheirCascadeChildrenAndReadNothing(t 
 	requireCalls(t, h, afterRemoveCall(goneRef("group", "g1"), goneRef("item", "i1"), goneRef("item", "i2")))
 }
 
-// TestRemoveRefsRereadTheirSetNullChildrenAsALoad checks that the SetNull children of a removed
-// record are re-read after AfterRemove, between one BeforeLoad and its AfterLoad.
-func TestRemoveRefsRereadTheirSetNullChildrenAsALoad(t *testing.T) {
+// TestRemoveRefsClearTheirSetNullChildrenWithNoLoad checks that the SetNull children of a removed
+// record are cleared in memory in the removal's own publish: AfterRemove is given the removed record
+// alone, never the child it cleared, and no BeforeLoad or AfterLoad runs, since nothing is read.
+func TestRemoveRefsClearTheirSetNullChildrenWithNoLoad(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
 	h := withHook(f)
@@ -194,11 +195,7 @@ func TestRemoveRefsRereadTheirSetNullChildrenAsALoad(t *testing.T) {
 	f.mustExec(t, f.db.Model(&itemRow{}).Where("owner_id = ?", "o1").Update("owner_id", nil))
 	f.mustExec(t, f.db.Delete(&ownerRow{ID: "o1"}))
 	f.refresh(t, Ref{Kind: "owner", ID: "o1", Remove: true})
-	requireCalls(t, h,
-		afterRemoveCall(goneRef("owner", "o1")),
-		beforeLoadCall(1, scopeOf(readRef("item", "i1"))),
-		afterLoadCall(1, readRef("item", "i1")),
-	)
+	requireCalls(t, h, afterRemoveCall(goneRef("owner", "o1")))
 	if it, _ := f.items.Get("i1"); it.OwnerID != "" {
 		t.Fatalf("i1 = %+v, want the reference cleared", it)
 	}

@@ -26,7 +26,7 @@ import (
 // liveAgentManager is the AgentManager a server passes its agent gateway handler, over a test
 // config and a client whose agent runtime reads its account: a reload re-reads the registration
 // into the live store, then has the client rebuild the agent; a removal drops the record, the keys
-// that granted it being re-read, then has the client follow it. The other methods reach the
+// that granted it being cleared of it, then has the client follow it. The other methods reach the
 // client's agent runtime. It records the names reloads and removals are called with, and when err
 // is set answers it instead of reading. A registration the runtime refuses is a *lib.NotAppliedError,
 // as the server returns it.

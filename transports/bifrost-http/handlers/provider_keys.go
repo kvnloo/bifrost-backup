@@ -359,8 +359,8 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 }
 
 // deleteProviderKey handles DELETE /api/providers/{provider}/keys/{key_id}: it deletes the key, drops
-// it from memory and re-reads the virtual keys whose grants the delete took away, then rebuilds the
-// provider and refreshes the catalog.
+// it from memory and clears it from the virtual keys whose grants the delete took away, then rebuilds
+// the provider and refreshes the catalog.
 func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 	provider, err := getProviderFromCtx(ctx)
 	if err != nil {
@@ -402,8 +402,8 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
-	// The key's removal runs whatever the re-read of the keys that granted it returns, so the catalog
-	// follows it either way.
+	// The manager rebuilds the provider and refreshes the catalog whatever the key's removal returns,
+	// so the catalog follows the delete either way.
 	if err := h.manager.OnKeyDeleted(ctx, provider, keyID); err != nil {
 		if lib.IsSavedNotApplied(err) {
 			logger.Error("Key %s of provider %s deleted but memory did not follow: %v", keyID, provider, err)

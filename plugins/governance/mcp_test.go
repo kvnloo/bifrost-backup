@@ -174,7 +174,8 @@ func TestLoadVirtualMCPs_RoundTrip(t *testing.T) {
 }
 
 // TestVirtualMCPInMemoryCRUD covers how definition and assignment writes reach the live store: a
-// definition edit ripples through the shared record, and an assignment change re-reads one key.
+// definition edit ripples through the shared record, an assignment change re-reads one key, and a
+// definition's removal clears it from the keys assigned it with no read.
 func TestVirtualMCPInMemoryCRUD(t *testing.T) {
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{
@@ -226,19 +227,24 @@ func TestVirtualMCPInMemoryCRUD(t *testing.T) {
 	h.detachVirtualMCP("vk-1", 9)
 	assert.Empty(t, assigned("vk-1"))
 
-	// A key record not yet refreshed after its definition went still names the id, which resolves to
-	// nil, so it is simply skipped. The record alone is dropped here; deleting the row would also
-	// delete the assignment and refresh the key.
+	// Removing a definition's record clears its id from the keys assigned it, in memory and with no
+	// read: only the record is dropped here, so the database still holds the assignment, and the key
+	// stops naming the id all the same.
 	h.attachVirtualMCP("vk-2", 7)
 	h.refresh(livestore.Ref{Kind: livestore.KindVirtualMCP, ID: registry.VirtualMCPKey(7), Remove: true})
 	assert.Nil(t, gs.virtualMCPByID(7))
-	assert.Equal(t, []uint{7}, assigned("vk-2"), "stale id remains; resolution skips it via the nil lookup")
+	stored, err := h.configStore.GetVirtualMCPIDsForVirtualKey(h.ctx, "vk-2")
+	require.NoError(t, err)
+	assert.Equal(t, []uint{7}, stored, "fixture check: the database still holds the assignment")
+	assert.Empty(t, assigned("vk-2"), "the removal clears the id from the key without reading the key")
 
 	// Deleting the definition deletes its assignments and refreshes the keys that held it.
 	h.putVirtualMCP(&configstoreTables.TableVirtualMCP{ID: 7, Name: "eng-3", Enabled: true})
+	h.attachVirtualMCP("vk-2", 7)
+	assert.Equal(t, []uint{7}, assigned("vk-2"), "fixture check: the key names the definition before its delete")
 	h.deleteVirtualMCP(7)
 	assert.Nil(t, gs.virtualMCPByID(7))
-	assert.Empty(t, assigned("vk-2"), "the key is re-read without the deleted definition")
+	assert.Empty(t, assigned("vk-2"), "the key does not name the deleted definition")
 }
 
 // TestSetVirtualMCPAssignmentsInMemory pins that a key's assignments can be replaced in one write: the

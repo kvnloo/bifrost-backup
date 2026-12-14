@@ -4107,10 +4107,9 @@ func scopedModelConfigIDs(gs *governance.LocalGovernanceStore, scope, scopeID st
 }
 
 // TestRemovingADeletedTeamOrCustomerClearsItsReferences checks that removing a team or customer
-// whose row the database has deleted leaves no key or team naming it: the records naming it are
-// re-read, through its links, with the reference the delete cleared. The delete routes therefore
-// delete the row before they remove the record; removed first, the records under it would be
-// re-read still naming it.
+// whose row the database has deleted leaves no key or team naming it: the live store clears the
+// reference from the records naming it, through its links, in memory and with no read, as the
+// delete cleared it from their rows.
 func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()

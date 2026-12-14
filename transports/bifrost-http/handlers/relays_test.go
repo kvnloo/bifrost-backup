@@ -36,7 +36,7 @@ import (
 // liveRelayManager makes memory follow the handler's relay writes as the server does: it re-reads a
 // written relay into the live store and has the runtime rebuild its endpoint from the account, an
 // endpoint that does not compile being a *lib.NotAppliedError, and drops a deleted relay's record,
-// the live store re-reading the keys that granted it, then has the runtime follow it.
+// the live store clearing it from the keys that granted it, then has the runtime follow it.
 type liveRelayManager struct {
 	config  *lib.Config
 	runtime *bifrost.Bifrost
@@ -63,8 +63,8 @@ func (m *liveRelayManager) ServeRelay(ctx *schemas.BifrostContext, in relay.Requ
 	return m.runtime.ServeRelay(ctx, in)
 }
 
-// RemoveRelay drops the relay's record, the keys that granted it being re-read, then has the runtime
-// follow it, which stops serving the relay.
+// RemoveRelay drops the relay's record, the keys that granted it being cleared of it, then has the
+// runtime follow it, which stops serving the relay.
 func (m *liveRelayManager) RemoveRelay(ctx context.Context, name string) error {
 	err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindRelay, ID: name, Remove: true}})
 	_ = m.runtime.RemoveRelay(name)
@@ -354,7 +354,7 @@ func TestRelaysHandlerSettlesRouteIDsOnUpdate(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, repeated.Response.StatusCode(), "one ID sent for two routes is refused")
 }
 
-// A delete frees the name at once and leaves re-reading the keys whose grants it took away to its
+// A delete frees the name at once and leaves clearing the keys whose grants it took away to its
 // manager: the handler reloads no key of its own.
 func TestRelaysHandlerDeleteLeavesTheGrantedKeysToItsManager(t *testing.T) {
 	config, _, manager := relaysTestConfig(t, &lib.Config{})
@@ -371,27 +371,25 @@ func TestRelaysHandlerDeleteLeavesTheGrantedKeysToItsManager(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "the name is free to reuse at once")
 }
 
-// staleRelayRemovals does what liveRelayManager does on a delete and then reports that memory did
-// not follow, as a manager whose re-read of the keys that granted the relay fails after the delete
-// committed does.
-type staleRelayRemovals struct {
+// failedRelayRemovals does what liveRelayManager does on a delete and then reports that memory did
+// not follow, as a manager whose removal fails after the delete committed does.
+type failedRelayRemovals struct {
 	*liveRelayManager
 }
 
 // RemoveRelay removes the relay and answers a saved-but-not-loaded error.
-func (m staleRelayRemovals) RemoveRelay(ctx context.Context, name string) error {
+func (m failedRelayRemovals) RemoveRelay(ctx context.Context, name string) error {
 	if err := m.liveRelayManager.RemoveRelay(ctx, name); err != nil {
 		return err
 	}
-	return &lib.SavedNotAppliedError{Err: errors.New("governance store unavailable")}
+	return &lib.SavedNotAppliedError{Err: errors.New("two records would hold one unique key")}
 }
 
-// A delete whose re-read of the granting keys fails is saved but answered 500, as every write whose
-// in-memory reload fails is: the relay is gone and its name free, while the keys keep their
-// previous records.
-func TestRelaysHandlerDeleteAnswers500WhenGrantedKeysCannotReload(t *testing.T) {
+// A delete whose removal fails is saved but answered 500, as every write whose in-memory reload
+// fails is: the relay is gone and its name free.
+func TestRelaysHandlerDeleteAnswers500WhenItsRemovalFails(t *testing.T) {
 	config, runtime, manager := relaysTestConfig(t, &lib.Config{})
-	h, err := NewRelaysHandler(staleRelayRemovals{manager}, config)
+	h, err := NewRelaysHandler(failedRelayRemovals{manager}, config)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
 	require.NoError(t, config.ConfigStore.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))

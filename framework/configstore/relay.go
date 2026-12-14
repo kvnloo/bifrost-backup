@@ -83,10 +83,12 @@ func writeRelayRoutes(tx *gorm.DB, cfg *schemas.RelayConfig, prev []tables.Table
 	for i, route := range cfg.Routes {
 		kept[i] = route.ID
 	}
-	// Only an edit that removes a route touches grants, so ordinary saves never lock grant rows.
+	// Only an edit that removes a route touches grants, so ordinary saves never lock grant rows. The
+	// prune runs as part of the removed routes' delete.
 	if slices.ContainsFunc(prev, func(route tables.TableRelayRoute) bool { return !slices.Contains(kept, route.ID) }) {
+		pruneTx := tx.WithContext(WithDelete(tx.Statement.Context, tables.TableRelayRoute{}.TableName()))
 		for _, grants := range grantTables {
-			if _, err := PruneRelayGrantRoutes(tx, grants.Table, grants.HolderColumn, cfg.Name, kept); err != nil {
+			if _, err := PruneRelayGrantRoutes(pruneTx, grants.Table, grants.HolderColumn, cfg.Name, kept); err != nil {
 				return fmt.Errorf("prune relay grants in %s: %w", grants.Table, err)
 			}
 		}
@@ -225,6 +227,7 @@ func (s *RDBConfigStore) UpdateRelay(ctx context.Context, cfg *schemas.RelayConf
 // DeleteRelay removes an endpoint, its grants and its vault-owned secrets, ErrNotFound
 // when it does not exist.
 func (s *RDBConfigStore) DeleteRelay(ctx context.Context, name string) error {
+	ctx = WithDelete(ctx, tables.TableRelay{}.TableName())
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// The relay row is locked before its children, in the same order UpdateRelay takes, so the two
 		// cannot deadlock. Loading it also lets the vault remove callback see the secrets it owns.

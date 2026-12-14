@@ -60,8 +60,8 @@ type ProviderManager interface {
 	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) error
 	// RemoveProvider makes memory and the runtime follow a provider delete the handler committed:
 	// the provider is dropped without reading the database, with the records it owns, the records
-	// that named it are re-read, and the runtime stops serving the provider. A failure means memory
-	// did not follow the saved delete.
+	// that named it are cleared of it in memory, and the runtime stops serving the provider. A failure
+	// means memory did not follow the saved delete.
 	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
 	GetModelsForProvider(provider schemas.ModelProvider) []string
 	GetUnfilteredModelsForProvider(provider schemas.ModelProvider) []string
@@ -76,10 +76,9 @@ type ProviderManager interface {
 	// OnKeyUpdated makes memory and the runtime follow a key the handler updated, as OnKeyAdded does.
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
 	// OnKeyDeleted makes memory and the runtime follow a key delete the handler committed: the key is
-	// dropped without reading the database, the live store re-reading the virtual keys that granted
-	// it, the provider's instance is rebuilt and the catalog follows. A failed re-read is a
-	// *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError; the removal stands
-	// either way.
+	// dropped without reading the database, the live store clearing it from the virtual keys that
+	// granted it, the provider's instance is rebuilt and the catalog follows. A failed removal is a
+	// *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError.
 	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
 	// RefreshLiveModelsForKey re-fetches list-models for a single key on
 	// demand. Returns ErrRefreshInProgress when the provider is already being
@@ -949,8 +948,8 @@ func (h *ProviderHandler) deleteProvider(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// The delete takes the provider's keys, its model configs and the virtual keys' provider configs
-	// with it; the provider's removal drops the records it owns and those naming it, and re-reads the
-	// virtual keys that held a provider config, through the live store's links.
+	// with it; the provider's removal drops the records it owns and those naming it, and clears it
+	// from the virtual keys that held a provider config, through the live store's links.
 	if err := h.config.ConfigStore.DeleteProvider(ctx, provider); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "Provider not found")

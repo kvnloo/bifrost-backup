@@ -695,8 +695,8 @@ func TestDeleteMCPClient_UnknownIDIsNotFound(t *testing.T) {
 
 // TestDeleteMCPClient_MakesOneRemovalAndNoKeyReloadOfItsOwn pins that deleting a client cascades over
 // the virtual keys' grants of it in the store and makes one removal call and no key reload of its
-// own: the removal re-reads the keys that granted the client through the live store's links
-// (TestDeleteRoutesFollowTheDeleteRule checks the re-read), so no key keeps a grant that would apply
+// own: the removal clears the client from the keys that granted it through the live store's links
+// (TestDeleteRoutesFollowTheDeleteRule checks the clear), so no key keeps a grant that would apply
 // again to a client created later under the same client_id.
 func TestDeleteMCPClient_MakesOneRemovalAndNoKeyReloadOfItsOwn(t *testing.T) {
 	SetLogger(&mockLogger{})
@@ -733,7 +733,7 @@ func TestDeleteMCPClient_MakesOneRemovalAndNoKeyReloadOfItsOwn(t *testing.T) {
 	assert.Empty(t, governance.reloaded, "no separate key reload")
 	remaining, err := store.GetVirtualKeyMCPConfigsByMCPClientID(ctx, row.ID)
 	require.NoError(t, err)
-	assert.Empty(t, remaining, "the grants are gone from the store, so the re-read drops them from memory")
+	assert.Empty(t, remaining, "the grants are gone from the store, as the removal's clear leaves them in memory")
 }
 
 // TestUpdateMCPClient_VKConfigsReloadTheAffectedKeysOnce pins that an update with vk_configs reloads

@@ -4749,8 +4749,8 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// The delete cascades over the virtual keys' grants of this client. The client's removal below
-	// re-reads the keys that held one, through the live store's links: left as cached, their grant
-	// would apply again to a client created later under the same client_id.
+	// clears the grant from the keys that held one, through the live store's links: left as cached,
+	// their grant would apply again to a client created later under the same client_id.
 	if err := h.store.ConfigStore.DeleteMCPClientConfig(ctx, id); err != nil {
 		// An unknown id leaves nothing to remove: the runtime manager is not reached.
 		if errors.Is(err, configstore.ErrNotFound) {

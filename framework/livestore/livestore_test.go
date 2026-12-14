@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"strings"
@@ -159,7 +160,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	if f.items, err = f.s.Register(Kind("item"), []Kind{"group", "owner"}, items,
 		ChildOf(Kind("group"), func(i *item) string { return i.GroupID }, f.itemsOfGroups(), Cascade),
-		ChildOf(Kind("owner"), func(i *item) string { return i.OwnerID }, itemsWhere("owner_id"), SetNull),
+		ChildOf(Kind("owner"), func(i *item) string { return i.OwnerID }, itemsWhere("owner_id"), SetNull(itemWithoutOwner)),
 		UniqueIndex("label", func(i *item) string { return i.Label }),
 		WithNegativeTTL[item](time.Minute),
 	); err != nil {
@@ -312,6 +313,16 @@ func itemLoader() Loader[item] {
 		},
 		ByID: itemsWhere("id"),
 	}
+}
+
+// itemWithoutOwner clears i's owner, as deleting an owner's row nulls owner_id on its items.
+func itemWithoutOwner(i *item, removed Removed) (*item, []Ref) {
+	if i.OwnerID != removed.ID {
+		return i, nil
+	}
+	next := *i
+	next.OwnerID = ""
+	return &next, nil
 }
 
 // itemsWhere reads the items whose column is one of values.
@@ -521,6 +532,47 @@ func TestRegistrationErrors(t *testing.T) {
 	}
 }
 
+// TestRegisterRefusesASetNullWithNoClearOrAClearOfAnotherKind checks that every link a SetNull can
+// be given refuses one with a nil clear and one whose clear takes another kind's records, naming the
+// kind and the parent, and that referencesVia refuses a link with no clearPart or no with.
+func TestRegisterRefusesASetNullWithNoClearOrAClearOfAnotherKind(t *testing.T) {
+	ownerOf := func(i *item) string { return i.OwnerID }
+	owners := func(i *item) []string { return []string{i.OwnerID} }
+	byOwner := itemIDsWhere("owner_id")
+	for _, tc := range []struct {
+		name string
+		opts []Option[item]
+		want string
+	}{
+		{"ChildOf with a nil clear", []Option[item]{ChildOf(Kind("owner"), ownerOf, itemsWhere("owner_id"), SetNull[item](nil))}, "has no clear"},
+		{"ChildOf with a clear of another kind", []Option[item]{ChildOf(Kind("owner"), ownerOf, itemsWhere("owner_id"), SetNull(pinWithoutGroup))}, "clears another kind's records"},
+		{"ChildIDsOf with a nil clear", []Option[item]{ChildIDsOf(Kind("owner"), ownerOf, byOwner, SetNull[item](nil))}, "has no clear"},
+		{"ChildIDsOf with a clear of another kind", []Option[item]{ChildIDsOf(Kind("owner"), ownerOf, byOwner, SetNull(pinWithoutGroup))}, "clears another kind's records"},
+		{"References with a nil clear", []Option[item]{References(Kind("owner"), owners, SetNull[item](nil))}, "has no clear"},
+		{"References with a clear of another kind", []Option[item]{References(Kind("owner"), owners, SetNull(holderWithoutTarget))}, "clears another kind's records"},
+		{"ReferencesByIndex with a nil clear", []Option[item]{
+			MultiIndex("by_owner", owners),
+			ReferencesByIndex[item](Kind("owner"), "by_owner", nil, SetNull[item](nil)),
+		}, "has no clear"},
+		{"referencesVia with no clearPart", []Option[item]{referencesVia(Kind("owner"), func(*item) *tagSet { return nil }, func(*tagSet) []string { return nil },
+			nil, func(i *item, _ *tagSet, _ Removed) (*item, []Ref) { return i, nil })}, "has no clear"},
+		{"referencesVia with no with", []Option[item]{referencesVia(Kind("owner"), func(*item) *tagSet { return nil }, func(*tagSet) []string { return nil },
+			func(p *tagSet, _ Removed) *tagSet { return p }, nil)}, "has no clear"},
+	} {
+		s := newStore()
+		_, err := s.Register(Kind("item"), []Kind{"owner"}, itemLoader(), tc.opts...)
+		s.Close()
+		if err == nil {
+			t.Fatalf("%s: Register succeeded, want an error", tc.name)
+		}
+		for _, w := range []string{`"item"`, `"owner"`, tc.want} {
+			if !strings.Contains(err.Error(), w) {
+				t.Fatalf("%s: Register = %v, want it to name %s", tc.name, err, w)
+			}
+		}
+	}
+}
+
 // TestRefreshOnWriter checks that a refresh replaces a changed row, removes a gone one, and
 // drops a Remove ref without reading.
 func TestRefreshOnWriter(t *testing.T) {
@@ -571,13 +623,20 @@ func TestUnchangedRecordKeepsPointer(t *testing.T) {
 	}
 }
 
-// TestRemoveNeedsNoDatabase checks that a delete takes effect while the database is down.
+// TestRemoveNeedsNoDatabase checks that a delete takes effect while the database is down, the
+// clearing of its SetNull children included.
 func TestRemoveNeedsNoDatabase(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
 	f.load(t)
 	sqlDB, _ := f.db.DB()
 	_ = sqlDB.Close()
+	if err := f.s.Refresh(context.Background(), []Ref{{Kind: "owner", ID: "o1", Remove: true}}); err != nil {
+		t.Fatalf("Remove with the database down = %v", err)
+	}
+	if it, ok := f.items.Get("i1"); !ok || it.OwnerID != "" {
+		t.Fatalf("i1 = %+v, %v; want it kept with the removed owner cleared", it, ok)
+	}
 	if err := f.s.Refresh(context.Background(), []Ref{{Kind: "group", ID: "g1", Remove: true}}); err != nil {
 		t.Fatalf("Remove with the database down = %v", err)
 	}
@@ -820,7 +879,7 @@ func TestRetriesStopWhenTheContextEndsDuringTheWait(t *testing.T) {
 }
 
 // TestChildren checks that refreshing a parent finds new children and drops gone ones, and
-// that removing a parent cascades or re-reads as its link says.
+// that removing a parent removes its children or clears their reference as its link says.
 func TestChildren(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
@@ -840,7 +899,7 @@ func TestChildren(t *testing.T) {
 	f.mustExec(t, f.db.Delete(&ownerRow{ID: "o1"}))
 	f.refresh(t, Ref{Kind: "owner", ID: "o1", Remove: true})
 	if it, ok := f.items.Get("i1"); !ok || it.OwnerID != "" {
-		t.Fatalf("SetNull must re-read the child: %+v, %v", it, ok)
+		t.Fatalf("SetNull must clear the child's reference: %+v, %v", it, ok)
 	}
 
 	f.refresh(t, Ref{Kind: "group", ID: "g1", Remove: true})
@@ -848,6 +907,252 @@ func TestChildren(t *testing.T) {
 		if _, ok := f.items.Get(id); ok {
 			t.Fatalf("Cascade must remove %s", id)
 		}
+	}
+}
+
+// queryCounters numbers the callbacks countQueries registers, so each has a name of its own.
+var queryCounters atomic.Int64
+
+// countQueries counts every query made through db from now on, by table, until the test ends, and
+// returns a function that reports the counts so far.
+func countQueries(t *testing.T, db *gorm.DB) func() map[string]int {
+	t.Helper()
+	var mu sync.Mutex
+	counts := make(map[string]int)
+	count := func(tx *gorm.DB) {
+		mu.Lock()
+		defer mu.Unlock()
+		counts[tx.Statement.Table]++
+	}
+	name := fmt.Sprintf("livestore_test:count_queries:%d", queryCounters.Add(1))
+	if err := db.Callback().Query().Before("gorm:query").Register(name, count); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Callback().Row().Before("gorm:row").Register(name, count); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = db.Callback().Query().Remove(name)
+		_ = db.Callback().Row().Remove(name)
+	})
+	return func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		return maps.Clone(counts)
+	}
+}
+
+// TestARemovalClearsASetNullChildInMemoryAndReadsNothing checks that removing a parent publishes its
+// SetNull child as the link's clear returns it, indexed under the cleared record and under the
+// removed parent no more, with no query made, and leaves a record that did not name the parent as
+// it was.
+func TestARemovalClearsASetNullChildInMemoryAndReadsNothing(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	f.load(t)
+	i2, _ := f.items.Get("i2")
+	f.mustExec(t, f.db.Model(&itemRow{}).Where("owner_id = ?", "o1").Update("owner_id", nil))
+	f.mustExec(t, f.db.Delete(&ownerRow{ID: "o1"}))
+	queries := countQueries(t, f.db)
+
+	f.refresh(t, Ref{Kind: "owner", ID: "o1", Remove: true})
+	if got := queries(); len(got) != 0 {
+		t.Fatalf("the removal queried %v, want no query", got)
+	}
+	if _, ok := f.owners.Get("o1"); ok {
+		t.Fatal("the removed owner is still held")
+	}
+	if it, ok := f.items.Get("i1"); !ok || *it != (item{ID: "i1", GroupID: "g1", Label: "l1"}) {
+		t.Fatalf("i1 = %+v, %v; want it kept with only its owner cleared", it, ok)
+	}
+	if it, ok := f.items.GetBy("label", "l1"); !ok || it.OwnerID != "" {
+		t.Fatalf("the label index holds %+v, %v; want the cleared i1", it, ok)
+	}
+	if got := f.items.List(ParentIndex("owner"), "o1"); len(got) != 0 {
+		t.Fatalf("items indexed under the removed owner = %v, want none", ids(got, func(i *item) string { return i.ID }))
+	}
+	if got, _ := f.items.Get("i2"); got != i2 {
+		t.Fatalf("i2 = %+v, want the item that named no owner left as it was", got)
+	}
+}
+
+// TestARefreshThatFindsAParentGoneClearsItsSetNullChildrenWithoutReadingThem checks that a refresh
+// whose read finds a parent's row gone removes the parent and clears its SetNull children in memory
+// in the same publish, with no query of the children's table.
+func TestARefreshThatFindsAParentGoneClearsItsSetNullChildrenWithoutReadingThem(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	f.load(t)
+	f.mustExec(t, f.db.Model(&itemRow{}).Where("owner_id = ?", "o1").Update("owner_id", nil))
+	f.mustExec(t, f.db.Delete(&ownerRow{ID: "o1"}))
+	queries := countQueries(t, f.db)
+
+	f.refresh(t, Ref{Kind: "owner", ID: "o1"})
+	if _, ok := f.owners.Get("o1"); ok {
+		t.Fatal("the owner whose row is gone is still held")
+	}
+	if it, ok := f.items.Get("i1"); !ok || *it != (item{ID: "i1", GroupID: "g1", Label: "l1"}) {
+		t.Fatalf("i1 = %+v, %v; want it kept with only its owner cleared", it, ok)
+	}
+	got := queries()
+	if got["owners"] == 0 {
+		t.Fatalf("the refresh queried %v, want it to read the owner's row", got)
+	}
+	if got["items"] != 0 {
+		t.Fatalf("the refresh queried %v, want no query of the items", got)
+	}
+}
+
+// badgeRow is a badge: it names an owner, whose delete deletes the badge, or, for a kept badge,
+// clears its owner and deletes the group the badge names, with that group's items.
+type badgeRow struct {
+	ID      string `gorm:"primaryKey"`
+	OwnerID *string
+	GroupID string
+	Name    string
+	Keep    bool
+}
+
+// TableName names the badges table.
+func (badgeRow) TableName() string { return "badges" }
+
+// badge is the record a badge row builds.
+type badge struct {
+	ID, OwnerID, GroupID, Name string
+	Keep                       bool
+}
+
+// badgeWithoutOwner mirrors the delete of a badge's owner: a badge that is not kept goes (nil), and
+// a kept one loses its owner while the group it names goes too (drop).
+func badgeWithoutOwner(b *badge, removed Removed) (*badge, []Ref) {
+	if b.OwnerID != removed.ID {
+		return b, nil
+	}
+	if !b.Keep {
+		return nil, nil
+	}
+	next := *b
+	next.OwnerID = ""
+	return &next, []Ref{{Kind: "group", ID: b.GroupID, Remove: true}}
+}
+
+// registerBadges registers badges on f's store beside the fixture's kinds, over rows, on a SetNull
+// link to owners that clears with clear, and with opts.
+func registerBadges(t *testing.T, f *fixture, clear func(*badge, Removed) (*badge, []Ref), opts []Option[badge], rows ...badgeRow) *Collection[badge] {
+	t.Helper()
+	if err := f.db.AutoMigrate(&badgeRow{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) > 0 {
+		f.mustExec(t, f.db.Create(rows))
+	}
+	build := func(r badgeRow) *badge {
+		b := &badge{ID: r.ID, GroupID: r.GroupID, Name: r.Name, Keep: r.Keep}
+		if r.OwnerID != nil {
+			b.OwnerID = *r.OwnerID
+		}
+		return b
+	}
+	byOwner := func(ctx context.Context, db *gorm.DB, ownerIDs []string) ([]*badge, error) {
+		var found []badgeRow
+		if err := db.WithContext(ctx).Where("owner_id IN ?", ownerIDs).Find(&found).Error; err != nil {
+			return nil, err
+		}
+		out := make([]*badge, 0, len(found))
+		for _, r := range found {
+			out = append(out, build(r))
+		}
+		return out, nil
+	}
+	opts = append([]Option[badge]{ChildOf(Kind("owner"), func(b *badge) string { return b.OwnerID }, byOwner, SetNull(clear))}, opts...)
+	badges, err := f.s.Register(Kind("badge"), []Kind{"owner", "group"}, rowLoader(func(b *badge) string { return b.ID }, build, nil), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return badges
+}
+
+// TestAClearThatReturnsNilRemovesItsRecordAndItsDropsGoWithTheirCascadeChildren checks that a
+// SetNull clear returning nil removes the record it was given, and that a record a clear drops is
+// removed in the same publish with its own Cascade children, each reported to AfterRemove, while
+// the records the removal cleared and kept are not, and nothing is read.
+func TestAClearThatReturnsNilRemovesItsRecordAndItsDropsGoWithTheirCascadeChildren(t *testing.T) {
+	o1 := "o1"
+	f := newFixture(t)
+	f.seed(t)
+	badges := registerBadges(t, f, badgeWithoutOwner, nil,
+		badgeRow{ID: "b1", OwnerID: &o1, GroupID: "g2", Keep: true},
+		badgeRow{ID: "b2", OwnerID: &o1, GroupID: "g1"},
+	)
+	h := withHook(f)
+	f.load(t)
+	queries := countQueries(t, f.db)
+
+	f.refresh(t, Ref{Kind: "owner", ID: "o1", Remove: true})
+	if b, ok := badges.Get("b2"); ok {
+		t.Fatalf("b2 = %+v; want it removed, its clear returned nil", b)
+	}
+	if b, ok := badges.Get("b1"); !ok || b.OwnerID != "" || b.GroupID != "g2" {
+		t.Fatalf("b1 = %+v, %v; want it kept with its owner cleared", b, ok)
+	}
+	if _, ok := f.groups.Get("g2"); ok {
+		t.Fatal("g2, which b1's clear dropped, is still held")
+	}
+	if _, ok := f.items.Get("i3"); ok {
+		t.Fatal("i3, a Cascade child of the dropped g2, is still held")
+	}
+	if _, ok := f.groups.Get("g1"); !ok {
+		t.Fatal("g1, which no clear dropped, was removed")
+	}
+	if it, ok := f.items.Get("i1"); !ok || it.OwnerID != "" {
+		t.Fatalf("i1 = %+v, %v; want it kept with the removed owner cleared", it, ok)
+	}
+	requireCalls(t, h, afterRemoveCall(goneRef("badge", "b2"), goneRef("group", "g2"), goneRef("item", "i3"), goneRef("owner", "o1")))
+	if got := queries(); len(got) != 0 {
+		t.Fatalf("the removal queried %v, want no query", got)
+	}
+}
+
+// TestARemovalWhoseClearsBreakAUniqueKeyPublishesTheRemovalAlone checks that a removal whose clears
+// would give one unique key to two records publishes its removals without any clear and returns the
+// UniqueConflictError: the parent goes, and the records it would have cleared keep their reference.
+// A read of the same refresh that fails too is returned with it, and the hooks are given both.
+func TestARemovalWhoseClearsBreakAUniqueKeyPublishesTheRemovalAlone(t *testing.T) {
+	o1 := "o1"
+	f := newFixture(t)
+	f.seed(t)
+	vacate := func(b *badge, removed Removed) (*badge, []Ref) {
+		if b.OwnerID != removed.ID {
+			return b, nil
+		}
+		next := *b
+		next.OwnerID, next.Name = "", "vacant"
+		return &next, nil
+	}
+	badges := registerBadges(t, f, vacate, []Option[badge]{UniqueIndex("name", func(b *badge) string { return b.Name })},
+		badgeRow{ID: "b1", OwnerID: &o1, Name: "first"},
+		badgeRow{ID: "b2", OwnerID: &o1, Name: "second"},
+	)
+	f.load(t)
+
+	h := withHook(f)
+	failReads(f, 1, nil)
+	err := f.s.Refresh(context.Background(), []Ref{{Kind: "owner", ID: "o1", Remove: true}, {Kind: "group", ID: "g1"}})
+	for who, err := range map[string]error{"Refresh": err, "AfterLoadFailed": h.failedWith} {
+		if !errors.Is(err, ErrUniqueConflict) || !strings.Contains(err.Error(), "read failed") {
+			t.Fatalf("%s was given %v, want the UniqueConflictError and the failed read", who, err)
+		}
+	}
+	if _, ok := f.owners.Get("o1"); ok {
+		t.Fatal("the removal did not publish")
+	}
+	for id, name := range map[string]string{"b1": "first", "b2": "second"} {
+		if b, ok := badges.Get(id); !ok || b.OwnerID != "o1" || b.Name != name {
+			t.Fatalf("%s = %+v, %v; want it as it was, since the clears were not published", id, b, ok)
+		}
+	}
+	if it, _ := f.items.Get("i1"); it.OwnerID != "o1" {
+		t.Fatalf("i1 = %+v, want it as it was, since no clear of the removal was published", it)
 	}
 }
 
@@ -952,7 +1257,7 @@ func TestRefreshKind(t *testing.T) {
 
 // TestRefreshKindFollowsTheLinksOfTheRecordsItRemoves checks that a record RefreshKind finds gone
 // leaves memory as one a Refresh finds gone does: its Cascade children with it, and its SetNull
-// children re-read with the reference cleared.
+// children cleared in memory.
 func TestRefreshKindFollowsTheLinksOfTheRecordsItRemoves(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
@@ -1029,6 +1334,38 @@ func TestSubscribers(t *testing.T) {
 	f.refresh(t, Ref{Kind: "group", ID: "g2"})
 	if !errors.Is(inner, ErrInSubscriber) {
 		t.Fatalf("Refresh from a subscriber = %v", inner)
+	}
+}
+
+// TestSubscribersHearARecordARemovalClearedAsAChange checks that a SetNull child a removal clears
+// reaches its kind's subscribers as a change from the record naming the removed parent to the
+// cleared one, in the removal's one publish and before the parent's own removal is heard.
+func TestSubscribersHearARecordARemovalClearedAsAChange(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	f.load(t)
+	before, _ := f.items.Get("i1")
+	var heard []string
+	var items []Change[item]
+	var owners []Change[owner]
+	f.items.Subscribe(func(_ context.Context, ch []Change[item]) {
+		heard = append(heard, "item")
+		items = append(items, ch...)
+	})
+	f.owners.Subscribe(func(_ context.Context, ch []Change[owner]) {
+		heard = append(heard, "owner")
+		owners = append(owners, ch...)
+	})
+
+	f.refresh(t, Ref{Kind: "owner", ID: "o1", Remove: true})
+	if !slices.Equal(heard, []string{"item", "owner"}) {
+		t.Fatalf("subscribers heard %v, want the cleared item, then the removed owner, once each", heard)
+	}
+	if len(items) != 1 || items[0].Old != before || items[0].New == nil || *items[0].New != (item{ID: "i1", GroupID: "g1", Label: "l1"}) {
+		t.Fatalf("item changes = %+v, want i1 from the record naming o1 to the cleared one", items)
+	}
+	if len(owners) != 1 || owners[0].Old == nil || owners[0].Old.ID != "o1" || owners[0].New != nil {
+		t.Fatalf("owner changes = %+v, want o1's removal", owners)
 	}
 }
 

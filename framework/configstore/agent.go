@@ -287,6 +287,7 @@ func (s *RDBConfigStore) ReplaceVirtualKeyAgentGrants(ctx context.Context, virtu
 // transaction, so no grant row can outlive the agent it references. A missing
 // registration is reported as ErrNotFound rather than silently succeeding.
 func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
+	ctx = WithDelete(ctx, tables.TableAgentRegistration{}.TableName())
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("agent_name = ?", name).Delete(&tables.TableVirtualKeyAgentGrant{}).Error; err != nil {
 			return err

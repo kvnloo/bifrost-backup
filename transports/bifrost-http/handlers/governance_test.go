@@ -6318,8 +6318,9 @@ func (m *deleteOrderGovernanceManager) RemoveCustomer(ctx context.Context, id st
 }
 
 // TestDeleteTeamAndCustomerDeleteTheRowBeforeRemovingTheRecord checks that the delete routes
-// delete the row before they remove the record, so the removal re-reads the keys and teams under it
-// with the reference the delete cleared.
+// delete the row before they remove the record: the removal clears the reference from the keys and
+// teams under it in memory, as the delete cleared it from their rows, so it follows only a delete
+// that committed.
 func TestDeleteTeamAndCustomerDeleteTheRowBeforeRemovingTheRecord(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()

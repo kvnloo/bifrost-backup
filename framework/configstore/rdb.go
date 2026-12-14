@@ -83,6 +83,30 @@ func sortTableKeysByID(keys []tables.TableKey) {
 	})
 }
 
+// deleteKey is the context key WithDelete marks a delete's statements with.
+type deleteKey struct{}
+
+// WithDelete returns ctx marked as carrying the delete of a row of table, beside any delete ctx
+// carries already. A delete runs its statements with it, those that drop or rewrite the rows naming
+// the deleted row (grants of it, references to it) included, so an observer of config writes can
+// tell which rows of a transaction changed only because the row they name went away.
+func WithDelete(ctx context.Context, table string) context.Context {
+	deletes := DeletesOf(ctx)
+	if slices.Contains(deletes, table) {
+		return ctx
+	}
+	return context.WithValue(ctx, deleteKey{}, append(slices.Clip(deletes), table))
+}
+
+// DeletesOf returns the tables whose row delete ctx carries (WithDelete), nil for none.
+func DeletesOf(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	deletes, _ := ctx.Value(deleteKey{}).([]string)
+	return deletes
+}
+
 // dbForUpdate adds a PostgreSQL row-level update lock to the query.
 func dbForUpdate(db *gorm.DB) *gorm.DB {
 	if db.Dialector.Name() != "postgres" {
@@ -1197,6 +1221,7 @@ func (s *RDBConfigStore) AddProvider(ctx context.Context, provider schemas.Model
 
 // DeleteProvider deletes a single provider and all its associated keys from the database.
 func (s *RDBConfigStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
+	ctx = WithDelete(ctx, tables.TableProvider{}.TableName())
 	if len(tx) == 0 {
 		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
 			return s.DeleteProvider(ctx, provider, transaction)
@@ -1438,6 +1463,7 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 
 // DeleteProviderKey deletes a single key for an existing provider.
 func (s *RDBConfigStore) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) error {
+	ctx = WithDelete(ctx, tables.TableKey{}.TableName())
 	if len(tx) == 0 {
 		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
 			return s.DeleteProviderKey(ctx, provider, keyID, transaction)
@@ -2659,6 +2685,7 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 // discoveries that name it, in tx when one is given, so a caller can delete its own rows naming the
 // client in the same transaction.
 func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error {
+	ctx = WithDelete(ctx, tables.TableMCPClient{}.TableName())
 	deleteClient := func(tx *gorm.DB) error {
 		// Find existing client
 		var existingClient tables.TableMCPClient
@@ -5223,6 +5250,7 @@ func (s *RDBConfigStore) SetVirtualMCPConfigIssues(ctx context.Context, id uint,
 // DeleteVirtualMCP removes a Virtual MCP and its VK assignments (explicit, so it holds on any DB
 // regardless of FK cascade support), ErrNotFound when it does not exist.
 func (s *RDBConfigStore) DeleteVirtualMCP(ctx context.Context, id uint) error {
+	ctx = WithDelete(ctx, tables.TableVirtualMCP{}.TableName())
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("tool_group_id = ?", id).Delete(&tables.TableVirtualKeyVirtualMCP{}).Error; err != nil {
 			return err
@@ -5544,6 +5572,7 @@ func (s *RDBConfigStore) UpdateTeam(ctx context.Context, team *tables.TableTeam,
 // Owned budgets cascade via the governance_budgets.team_id FK.
 // Rate limit is a sibling row (team holds a FK to it) — deleted explicitly.
 func (s *RDBConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error {
+	ctx = WithDelete(ctx, tables.TableTeam{}.TableName())
 	if len(tx) == 0 || tx[0] == nil {
 		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
 			return s.DeleteTeam(ctx, id, transaction)
@@ -5704,6 +5733,7 @@ func (s *RDBConfigStore) UpdateCustomer(ctx context.Context, customer *tables.Ta
 
 // DeleteCustomer deletes a customer from the database.
 func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
+	ctx = WithDelete(ctx, tables.TableCustomer{}.TableName())
 	if len(tx) == 0 || tx[0] == nil {
 		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
 			return s.DeleteCustomer(ctx, id, transaction)

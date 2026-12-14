@@ -6,6 +6,7 @@ import (
 	"hash"
 	"io"
 	"math"
+	"slices"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -200,6 +201,126 @@ func SealGrantSet(g *GrantSet) *GrantSet {
 	}
 	g.ID = w.Sum()
 	return g
+}
+
+// The Without methods return a set as deleting one record leaves an owner's grant rows: without
+// the grants that named it, sealed, or the set itself when it names none of it, so owners sharing a
+// set keep sharing it. A nil set returns nil. A list that loses entries stays a list, empty or not,
+// as the loaders build one for an owner whose rows were read, except the virtual MCP IDs, which a
+// loader leaves nil for an owner with none assigned.
+
+// WithoutProvider drops the grants of provider: its delete deletes the owners' provider configs
+// for it.
+func (g *GrantSet) WithoutProvider(provider string) *GrantSet {
+	if g == nil || !slices.ContainsFunc(g.Providers, func(p ProviderGrant) bool { return p.Provider == provider }) {
+		return g
+	}
+	next := *g
+	next.Providers = slices.DeleteFunc(slices.Clone(g.Providers), func(p ProviderGrant) bool { return p.Provider == provider })
+	return SealGrantSet(&next)
+}
+
+// WithoutKey drops keyID from the key lists of the provider grants: a key's delete deletes the rows
+// that list it under the owners' provider configs, which stay. A grant of every key is left as it is.
+func (g *GrantSet) WithoutKey(keyID string) *GrantSet {
+	if g == nil {
+		return g
+	}
+	var providers []ProviderGrant
+	for i, p := range g.Providers {
+		if !slices.Contains(p.KeyIDs, keyID) || slices.Contains(p.KeyIDs, "*") {
+			continue
+		}
+		if providers == nil {
+			providers = slices.Clone(g.Providers)
+		}
+		providers[i].KeyIDs = slices.DeleteFunc(slices.Clone(p.KeyIDs), func(id string) bool { return id == keyID })
+	}
+	if providers == nil {
+		return g
+	}
+	next := *g
+	next.Providers = providers
+	return SealGrantSet(&next)
+}
+
+// WithoutMCPClient drops the grants of the MCP client clientID: its delete deletes the owners' MCP
+// configs for it. A grant that holds another row ID than rowID names a client created again under
+// the same ID since, and stays; rowID 0, or a grant holding none, matches by clientID alone.
+func (g *GrantSet) WithoutMCPClient(clientID string, rowID uint) *GrantSet {
+	names := func(m MCPGrant) bool {
+		return m.ClientID == clientID && (rowID == 0 || m.ClientRowID == 0 || m.ClientRowID == rowID)
+	}
+	if g == nil || !slices.ContainsFunc(g.MCP, names) {
+		return g
+	}
+	next := *g
+	next.MCP = slices.DeleteFunc(slices.Clone(g.MCP), names)
+	return SealGrantSet(&next)
+}
+
+// WithoutAgent drops the grant of the agent name: its delete deletes the owners' agent grants.
+func (g *GrantSet) WithoutAgent(name string) *GrantSet {
+	if g == nil || !slices.Contains(g.Agents, name) {
+		return g
+	}
+	next := *g
+	next.Agents = slices.DeleteFunc(slices.Clone(g.Agents), func(a string) bool { return a == name })
+	return SealGrantSet(&next)
+}
+
+// WithoutVirtualMCP drops the virtual MCP id from the assigned ones: its delete deletes the
+// owners' assignments.
+func (g *GrantSet) WithoutVirtualMCP(id uint) *GrantSet {
+	if g == nil || !slices.Contains(g.VirtualMCPIDs, id) {
+		return g
+	}
+	next := *g
+	next.VirtualMCPIDs = slices.DeleteFunc(slices.Clone(g.VirtualMCPIDs), func(v uint) bool { return v == id })
+	if len(next.VirtualMCPIDs) == 0 {
+		next.VirtualMCPIDs = nil
+	}
+	return SealGrantSet(&next)
+}
+
+// WithoutRelay drops the grant of the relay name: its delete deletes the owners' relay grants.
+func (g *GrantSet) WithoutRelay(name string) *GrantSet {
+	if g == nil || !slices.ContainsFunc(g.Relays, func(r schemas.RelayPermit) bool { return r.Relay == name }) {
+		return g
+	}
+	next := *g
+	next.Relays = slices.DeleteFunc(slices.Clone(g.Relays), func(r schemas.RelayPermit) bool { return r.Relay == name })
+	return SealGrantSet(&next)
+}
+
+// WithoutRelayRoute drops the route of relay from the grants that list it: a relay save that
+// drops a route prunes it from the owners' grants, and deletes a grant left naming no route. A
+// grant of every route of the relay is left as it is.
+func (g *GrantSet) WithoutRelayRoute(relay, route string) *GrantSet {
+	if g == nil {
+		return g
+	}
+	var relays []schemas.RelayPermit
+	dropped := false
+	for i, r := range g.Relays {
+		if r.Relay != relay || r.Routes == nil || r.Routes.IsUnrestricted() || !slices.Contains(r.Routes, route) {
+			continue
+		}
+		if relays == nil {
+			relays = slices.Clone(g.Relays)
+		}
+		relays[i].Routes = slices.DeleteFunc(slices.Clone(r.Routes), func(id string) bool { return id == route })
+		dropped = dropped || len(relays[i].Routes) == 0
+	}
+	if relays == nil {
+		return g
+	}
+	if dropped {
+		relays = slices.DeleteFunc(relays, func(r schemas.RelayPermit) bool { return r.Relay == relay && len(r.Routes) == 0 })
+	}
+	next := *g
+	next.Relays = relays
+	return SealGrantSet(&next)
 }
 
 // ContentHasher writes a value's fields into a SHA-256 hash for interning by content. Every field

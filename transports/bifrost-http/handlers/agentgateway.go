@@ -89,8 +89,8 @@ type AgentManager interface {
 	// (lib.IsSavedNotApplied).
 	ReloadAgentRegistration(ctx context.Context, name string, opts ...livestore.RefreshOption) error
 	// RemoveAgentRegistration retires a deleted registration's runtime and drops its record; the
-	// records that held a grant of the agent are re-read. The removal stands whatever the re-read
-	// returns; a failed re-read is a *lib.SavedNotAppliedError.
+	// records that held a grant of the agent are cleared of it in memory, with no read. A failed
+	// removal is a *lib.SavedNotAppliedError.
 	RemoveAgentRegistration(ctx context.Context, name string) error
 	// ValidateAgent checks a registration a create or update is about to write with the one
 	// registration validator the runtime runs again when it builds the agent, and proves an enabled
@@ -594,7 +594,7 @@ func (h *AgentGatewayHandler) get(ctx *fasthttp.RequestCtx) {
 }
 
 // delete removes a registration and its grants, then has the manager retire the agent and drop its
-// record, the virtual keys that granted it being re-read, responding 204 because there is no
+// record, the virtual keys that granted it being cleared of it, responding 204 because there is no
 // remaining representation to return. A missing agent answers 404 and changes nothing.
 func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 	name := pathName(ctx)

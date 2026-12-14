@@ -24,9 +24,11 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// deleteReadFailures fails a database's reads while armed: left below zero fails every read.
+// deleteReadFailures fails a database's reads while armed, left below zero failing every read, and
+// counts the reads it failed.
 type deleteReadFailures struct {
-	left atomic.Int32
+	left   atomic.Int32
+	failed atomic.Int32
 }
 
 // install registers the failures on db's query callbacks.
@@ -42,12 +44,14 @@ func (f *deleteReadFailures) install(t *testing.T, db *gorm.DB) {
 				break
 			}
 		}
+		f.failed.Add(1)
 		_ = tx.AddError(errors.New("sql: database is closed"))
 	}))
 }
 
-// errDeleteContractStep is the failure a manager whose removal read nothing reports after it, as a
-// removal whose plugin is not loaded does.
+// errDeleteContractStep is the failure a manager reports from a step after memory followed the
+// delete, as one whose plugin is not loaded, whose runtime cannot stop the deleted record or whose
+// provider rebuild fails does.
 var errDeleteContractStep = errors.New("plugin not loaded")
 
 // deleteContractEnv is a config store and a live store loaded from it, with managers that make
@@ -58,9 +62,10 @@ type deleteContractEnv struct {
 	store  configstore.ConfigStore
 	live   *livestore.Store
 	reads  *deleteReadFailures
-	// fail makes the manager call fail after the commit: the re-reads of the records naming the
-	// deleted one find the database unreadable, and a call that read nothing reports
-	// errDeleteContractStep once its removal stands.
+	// unreadable makes the database unreadable while a manager call makes memory follow the delete:
+	// a removal reads nothing, so only a route that re-reads the record its delete updated fails.
+	unreadable bool
+	// fail makes a manager call report errDeleteContractStep once its refresh succeeded.
 	fail bool
 	// calls counts manager calls.
 	calls int
@@ -86,19 +91,22 @@ func newDeleteContractEnv(t *testing.T, seed func(t *testing.T, ctx context.Cont
 }
 
 // refresh is the memory work of every manager call a delete route makes: refs in one refresh, with
-// a failure after the commit when fail is set.
+// the database unreadable during it when unreadable is set, and errDeleteContractStep reported after
+// it when fail is set.
 func (e *deleteContractEnv) refresh(ctx context.Context, refs ...livestore.Ref) error {
 	e.calls++
 	quick := livestore.RetryErrors(1, time.Millisecond)
-	if !e.fail {
-		return lib.RefreshLiveStore(ctx, e.live, refs, quick)
+	if e.unreadable {
+		e.reads.left.Store(-1)
+		defer e.reads.left.Store(0)
 	}
-	e.reads.left.Store(-1)
-	defer e.reads.left.Store(0)
 	if err := lib.RefreshLiveStore(ctx, e.live, refs, quick); err != nil {
 		return err
 	}
-	return &lib.SavedNotAppliedError{Err: errDeleteContractStep}
+	if e.fail {
+		return &lib.SavedNotAppliedError{Err: errDeleteContractStep}
+	}
+	return nil
 }
 
 // removeRef is the Remove ref of one record.
@@ -164,7 +172,7 @@ func (p deleteContractProviders) RemoveProvider(ctx context.Context, provider sc
 	return p.e.refresh(ctx, removeRef(livestore.KindProvider, string(provider)))
 }
 
-// OnKeyDeleted drops the key; the live store re-reads the keys that granted it.
+// OnKeyDeleted drops the key; the live store clears it from the keys that granted it.
 func (p deleteContractProviders) OnKeyDeleted(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
 	return p.e.refresh(ctx, removeRef(livestore.KindProviderKey, keyID))
 }
@@ -211,7 +219,7 @@ func (deleteContractRelays) ServeRelay(*schemas.BifrostContext, relay.Request) (
 	return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "not reached by a delete"}}
 }
 
-// RemoveRelay drops the relay; the keys that granted it are re-read through the grant link.
+// RemoveRelay drops the relay; the keys that granted it are cleared of it through the grant link.
 func (r deleteContractRelays) RemoveRelay(ctx context.Context, name string) error {
 	return r.e.refresh(ctx, removeRef(livestore.KindRelay, name))
 }
@@ -265,7 +273,7 @@ type deleteContractRoute struct {
 	// held reports whether memory holds the deleted record.
 	held func(e *deleteContractEnv) bool
 	// names, when set, reports whether a record memory holds still names the deleted one: the
-	// record the route seeds to name it, which the live store re-reads through its link. That
+	// record the route seeds to name it, which the live store clears through its link. That
 	// record missing from memory counts as naming it, so a delete that drops it fails the check.
 	names func(e *deleteContractEnv) bool
 	// stored reports whether the database still holds the deleted row.
@@ -667,12 +675,20 @@ func deleteContractRoutes() []deleteContractRoute {
 
 // TestDeleteRoutesFollowTheDeleteRule checks every delete route against the delete rule: a delete
 // removes its record and the live store follows its links, so no record memory holds still names
-// it; when the re-read of the records naming it fails after the delete committed, the route answers
-// the saved-but-not-loaded 500, the row stays deleted, the deleted record is gone from memory and
-// the delete is recorded; when the row is already gone from the database, the route answers 404,
-// makes no manager call, records nothing and leaves memory as it is.
+// it. With the database unreadable once the delete committed, the route still answers its success
+// and records the delete: the removal reads nothing, drops the deleted record and clears the records
+// naming it in memory; only a route whose delete updates another record, which it re-reads (a
+// prompt version's prompt), answers the saved-but-not-loaded 500 with that record as it was. A
+// manager whose step after memory followed fails makes the route answer the saved-but-not-loaded
+// 500, with the row deleted, memory following the delete and the delete recorded. When the row is
+// already gone from the database, the route answers 404, makes no manager call, records nothing and
+// leaves memory as it is.
 func TestDeleteRoutesFollowTheDeleteRule(t *testing.T) {
 	for _, route := range deleteContractRoutes() {
+		want := fasthttp.StatusOK
+		if route.ok != 0 {
+			want = route.ok
+		}
 		t.Run(route.name+"/a delete", func(t *testing.T) {
 			e := newDeleteContractEnv(t, route.seed)
 			require.True(t, route.held(e), "memory holds the record before the delete")
@@ -682,30 +698,51 @@ func TestDeleteRoutesFollowTheDeleteRule(t *testing.T) {
 			ctx := newTestRequestCtx("")
 			route.call(t, e, ctx)
 
-			want := fasthttp.StatusOK
-			if route.ok != 0 {
-				want = route.ok
-			}
 			requireStatus(t, ctx, want)
 			requireSingleAuditChange(t, ctx, route.event)
 			require.False(t, route.stored(t, e), "the row is deleted")
 			require.False(t, route.held(e), "the record leaves memory")
 			if route.names != nil {
-				require.False(t, route.names(e), "the record naming the deleted one is re-read without it")
+				require.False(t, route.names(e), "the record naming the deleted one is cleared of it")
 			}
 		})
-		t.Run(route.name+"/a failed re-read after the commit", func(t *testing.T) {
+		t.Run(route.name+"/an unreadable database after the commit", func(t *testing.T) {
+			e := newDeleteContractEnv(t, route.seed)
+			require.True(t, route.held(e), "memory holds the record before the delete")
+			if route.names != nil {
+				require.True(t, route.names(e), "fixture check: a record in memory names the deleted one")
+			}
+			e.unreadable = true
+			ctx := newTestRequestCtx("")
+			route.call(t, e, ctx)
+
+			if route.part {
+				requireSavedNotLoaded(t, ctx, route.noun)
+				requireSingleAuditChange(t, ctx, route.event)
+				require.False(t, route.stored(t, e), "the delete stays")
+				require.True(t, route.held(e), "the record the delete updated keeps its previous state when its re-read fails")
+				return
+			}
+			requireStatus(t, ctx, want)
+			requireSingleAuditChange(t, ctx, route.event)
+			require.False(t, route.stored(t, e), "the row is deleted")
+			require.Zero(t, e.reads.failed.Load(), "the removal reads nothing")
+			require.False(t, route.held(e), "the record leaves memory")
+			if route.names != nil {
+				require.False(t, route.names(e), "the record naming the deleted one is cleared of it in memory")
+			}
+		})
+		t.Run(route.name+"/a manager step failing after memory followed", func(t *testing.T) {
 			e := newDeleteContractEnv(t, route.seed)
 			require.True(t, route.held(e), "memory holds the record before the delete")
 			e.fail = true
 			ctx := newTestRequestCtx("")
 			route.call(t, e, ctx)
-			e.reads.left.Store(0)
 
 			requireSavedNotLoaded(t, ctx, route.noun)
 			requireSingleAuditChange(t, ctx, route.event)
 			require.False(t, route.stored(t, e), "the delete stays")
-			require.Equal(t, route.part, route.held(e), "a record of its own is removed whatever the re-read returned")
+			require.False(t, route.held(e), "memory follows the delete whatever the manager's later step returned")
 		})
 		t.Run(route.name+"/a row already gone", func(t *testing.T) {
 			e := newDeleteContractEnv(t, route.seed)

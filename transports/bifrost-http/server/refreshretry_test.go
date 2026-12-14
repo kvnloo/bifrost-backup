@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,10 +27,11 @@ import (
 )
 
 // readFailures fails reads of a database: the next few, or every one while it is set to fail
-// them all.
+// them all, and counts the reads it failed.
 type readFailures struct {
-	left  atomic.Int32 // reads still to fail; below zero, every read fails
-	table string       // when set, only reads of this table fail
+	left   atomic.Int32 // reads still to fail; below zero, every read fails
+	table  string       // when set, only reads of this table fail
+	failed atomic.Int32 // reads failed so far
 }
 
 // install registers the failures on db's query callbacks.
@@ -48,6 +50,7 @@ func (f *readFailures) install(t *testing.T, db *gorm.DB) {
 				break
 			}
 		}
+		f.failed.Add(1)
 		_ = tx.AddError(errors.New("sql: database is closed"))
 	}))
 }
@@ -218,21 +221,21 @@ func TestReloadVirtualKeyWaitsForARowNotVisibleYet(t *testing.T) {
 	require.True(t, ok, "the key is in memory")
 }
 
-// TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails checks the removals that follow a committed delete
-// against a database that cannot be read once the delete commits: the deleted record leaves memory,
-// since its removal reads nothing, the record naming it, which the live store re-reads through its
-// link, keeps its previous record, and the error says the delete was saved but not loaded.
-func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) {
+// TestDeleteRemovalsClearTheRecordsNamingThemWithNoRead checks the removals that follow a committed
+// delete against a database that cannot be read once the delete commits: the removal reads nothing,
+// so it succeeds, the deleted record leaves memory, and the records naming it, which the live store
+// follows through their links, are cleared of it in memory as the delete left their rows.
+func TestDeleteRemovalsClearTheRecordsNamingThemWithNoRead(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// seed writes the row and a key holding it, and loads both into memory.
+		// seed writes the row and the records naming it, and loads them into memory.
 		seed func(t *testing.T, server *BifrostHTTPServer)
-		// remove commits the delete and makes memory follow it with the reads failing.
+		// remove commits the delete and makes memory follow it with every read failing.
 		remove func(t *testing.T, server *BifrostHTTPServer, reads *readFailures) error
 		// held reports whether memory still holds the deleted record.
 		held func(server *BifrostHTTPServer) bool
-		// stale reports whether the record naming the deleted one still names it.
-		stale func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool
+		// names reports whether a record memory holds still names the deleted one.
+		names func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool
 	}{
 		{
 			name: "team",
@@ -254,10 +257,39 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 				_, ok := server.Config.LiveStore.Collections.Teams.Get("team-1")
 				return ok
 			},
-			stale: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
+			names: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
 				vk, ok := gs.GetVirtualKeyByID(context.Background(), "vk-1")
-				require.True(t, ok)
+				require.True(t, ok, "the key naming the team stays in memory")
 				return vk.TeamID == "team-1"
+			},
+		},
+		{
+			name: "customer",
+			seed: func(t *testing.T, server *BifrostHTTPServer) {
+				ctx := context.Background()
+				store := server.Config.ConfigStore
+				require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
+				require.NoError(t, server.ReloadCustomer(ctx, "cust-1"))
+				require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: schemas.Ptr("cust-1")}))
+				require.NoError(t, server.ReloadTeam(ctx, "team-1"))
+				require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true), CustomerID: schemas.Ptr("cust-1")}))
+				require.NoError(t, server.ReloadVirtualKey(ctx, "vk-1"))
+			},
+			remove: func(t *testing.T, server *BifrostHTTPServer, reads *readFailures) error {
+				require.NoError(t, server.Config.ConfigStore.DeleteCustomer(context.Background(), "cust-1"))
+				reads.left.Store(-1)
+				return server.RemoveCustomer(shortDeadline(t), "cust-1")
+			},
+			held: func(server *BifrostHTTPServer) bool {
+				_, ok := server.Config.LiveStore.Collections.Customers.Get("cust-1")
+				return ok
+			},
+			names: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
+				vk, ok := gs.GetVirtualKeyByID(context.Background(), "vk-1")
+				require.True(t, ok, "the key naming the customer stays in memory")
+				team, ok := server.Config.LiveStore.Collections.Teams.Get("team-1")
+				require.True(t, ok, "the team naming the customer stays in memory")
+				return vk.CustomerID == "cust-1" || team.CustomerID == "cust-1"
 			},
 		},
 		{
@@ -281,7 +313,7 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 				_, ok := server.Config.LiveStore.Collections.VirtualMCPs.Get(registry.VirtualMCPKey(3))
 				return ok
 			},
-			stale: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
+			names: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
 				return len(assignedVirtualMCPs(t, server, gs, "vk-1")) == 1
 			},
 		},
@@ -312,10 +344,10 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 				_, modelConfig := server.Config.LiveStore.Collections.ModelConfigs.Get("mc-openai")
 				return provider || modelConfig
 			},
-			stale: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
+			names: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
 				vk, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
-				require.True(t, ok)
-				return vk.Grants != nil && len(vk.Grants.Providers) == 1
+				require.True(t, ok, "the key granted the provider stays in memory")
+				return slices.Contains(registry.GrantedProviders(vk.Grants), "openai")
 			},
 		},
 	} {
@@ -323,17 +355,17 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 			server, gs := governedServer(t)
 			tc.seed(t, server)
 			require.True(t, tc.held(server), "memory holds the record before the delete")
-			require.True(t, tc.stale(t, server, gs), "the record naming it names it before the delete")
+			require.True(t, tc.names(t, server, gs), "fixture check: a record in memory names it before the delete")
 			reads := &readFailures{}
 			reads.install(t, server.Config.ConfigStore.DB())
 
 			err := tc.remove(t, server, reads)
 			reads.left.Store(0)
 
-			require.Error(t, err)
-			require.True(t, lib.IsSavedNotApplied(err), "the error says the delete is saved: %v", err)
-			require.False(t, tc.held(server), "the removal stands whatever the re-read returned")
-			require.True(t, tc.stale(t, server, gs), "the record naming it keeps its previous record")
+			require.NoError(t, err, "the removal reads nothing, so the unreadable database does not fail it")
+			require.Zero(t, reads.failed.Load(), "the removal made no read")
+			require.False(t, tc.held(server), "the deleted record leaves memory")
+			require.False(t, tc.names(t, server, gs), "the record naming it is cleared in memory")
 		})
 	}
 }
@@ -424,11 +456,11 @@ func TestMCPClientReloadRetriesItsRead(t *testing.T) {
 	}
 }
 
-// TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails checks an MCP
-// client delete whose re-read of the key granting the client fails once the delete commits: the
-// runtime stops serving the client, and the hosted /mcp server drops the client's tools, whatever
-// the re-read returned.
-func TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails(t *testing.T) {
+// TestRemovingAnMCPClientDropsItsToolsAndClearsItsGrantWithNoRead checks an MCP client delete
+// against a database that cannot be read once the delete commits: the removal reads nothing, so it
+// succeeds, the runtime stops serving the client, the hosted /mcp server drops the client's tools,
+// and the key granting the client is cleared of it in memory.
+func TestRemovingAnMCPClientDropsItsToolsAndClearsItsGrantWithNoRead(t *testing.T) {
 	ctx := context.Background()
 	upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
 	upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -471,8 +503,14 @@ func TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails(t
 	err = server.RemoveMCPClient(shortDeadline(t), docs.ID)
 	reads.left.Store(0)
 
-	require.True(t, lib.IsSavedNotApplied(err), "the error says the delete is saved: %v", err)
+	require.NoError(t, err, "the removal reads nothing, so the unreadable database does not fail it")
+	require.Zero(t, reads.failed.Load(), "the removal made no read")
 	require.NotContains(t, tools.names(), "docs-search", "the hosted server drops the deleted client's tools")
+	_, ok = server.Config.LiveStore.Collections.MCPClients.Get(docs.ID)
+	require.False(t, ok, "the client's record leaves memory")
+	vk, ok = server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+	require.True(t, ok, "the key granting the client stays in memory")
+	require.Empty(t, registry.GrantedMCPClients(vk.Grants), "the key is cleared of the client in memory")
 }
 
 // shortDeadline is a context whose deadline ends a refresh's retries within the test.

@@ -190,9 +190,9 @@ func deleteVirtualMCPRequest(h *VirtualMCPHandler, id uint) *fasthttp.RequestCtx
 }
 
 // TestDeleteVirtualMCPMakesOneRemovalAndNoKeyReloadOfItsOwn pins that a delete cascades over the
-// assignments and makes one removal call and no key reload of its own: the removal re-reads the
-// keys the Virtual MCP was assigned to through the live store's links, so no key record keeps the
-// deleted ID (TestDeleteRoutesFollowTheDeleteRule checks the re-read).
+// assignments and makes one removal call and no key reload of its own: the removal clears the
+// Virtual MCP from the keys it was assigned to through the live store's links, so no key record
+// keeps the deleted ID (TestDeleteRoutesFollowTheDeleteRule checks the clear).
 func TestDeleteVirtualMCPMakesOneRemovalAndNoKeyReloadOfItsOwn(t *testing.T) {
 	store := setupPricingOverrideHandlerStore(t)
 	id := newVirtualMCPDeleteFixture(t, store)
@@ -208,12 +208,12 @@ func TestDeleteVirtualMCPMakesOneRemovalAndNoKeyReloadOfItsOwn(t *testing.T) {
 	assert.Empty(t, assigned, "the delete cascaded over the assignment")
 }
 
-// TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload pins that a delete whose removal fails
-// is saved but answered 500, as every write whose in-memory reload fails is.
-func TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload(t *testing.T) {
+// TestDeleteVirtualMCPAnswers500WhenItsRemovalFails pins that a delete whose removal fails (no live
+// store is loaded, say) is saved but answered 500, as every write whose in-memory reload fails is.
+func TestDeleteVirtualMCPAnswers500WhenItsRemovalFails(t *testing.T) {
 	store := setupPricingOverrideHandlerStore(t)
 	id := newVirtualMCPDeleteFixture(t, store)
-	gm := &vmcpDeleteGovernanceManager{err: &lib.SavedNotAppliedError{Err: errors.New("database unreachable")}}
+	gm := &vmcpDeleteGovernanceManager{err: &lib.SavedNotAppliedError{Err: livestore.ErrNoLiveStore}}
 	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, governanceManager: gm, logger: &mockLogger{}}
 
 	reqCtx := deleteVirtualMCPRequest(h, id)

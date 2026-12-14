@@ -73,8 +73,9 @@ func TestAChildReadBeforeItsParentIsRemovedFollowsTheRemoval(t *testing.T) {
 		name   string
 		child  itemRow
 		parent Ref
-		// locked are the records the parent's removal locks; none may share the child's stripe, or
-		// the removal would wait for the child's held read.
+		// locked are the records the parent's removal locks, the SetNull children it clears
+		// included; none may share the child's stripe, or the removal would wait for the child's
+		// held read.
 		locked []Ref
 		// remove deletes the parent's row as the database's foreign keys would.
 		remove []string
@@ -96,7 +97,7 @@ func TestAChildReadBeforeItsParentIsRemovedFollowsTheRemoval(t *testing.T) {
 			name:   "SetNull",
 			child:  itemRow{ID: "i8", GroupID: "g2", OwnerID: &owner, Label: "l8"},
 			parent: Ref{Kind: "owner", ID: "o1"},
-			locked: []Ref{{Kind: "owner", ID: "o1"}, {Kind: "item", ID: "i1"}, {Kind: "group", ID: "g1"}},
+			locked: []Ref{{Kind: "owner", ID: "o1"}, {Kind: "item", ID: "i1"}},
 			remove: []string{"UPDATE items SET owner_id = NULL WHERE owner_id = 'o1'", "DELETE FROM owners WHERE id = 'o1'"},
 			check: func(t *testing.T, f *fixture) {
 				if it, ok := f.items.Get("i8"); !ok || it.OwnerID != "" || it.GroupID != "g2" {

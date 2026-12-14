@@ -9450,11 +9450,12 @@ func retryWhileMCPClientBusy(id string, apply func() error) error {
 
 // RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
 // runtime stops serving the client, and its record is dropped without reading the database, so the
-// records that named it follow their links in the same refresh (the virtual keys it was granted to
-// are re-read). The MCP catalog prices tools from the record, so its prices, keyed by client name,
-// go with it and do not apply to the next client registered under that name. The record is dropped
-// whatever the runtime returned, since the row is gone: a runtime that cannot stop the client is
-// returned as a *SavedNotAppliedError, joined with a failed re-read's.
+// records that named it follow their links in the same publish (the virtual keys it was granted to
+// are cleared of it in memory, with no read). The MCP catalog prices tools from the record, so its
+// prices, keyed by client name, go with it and do not apply to the next client registered under
+// that name. The record is dropped whatever the runtime returned, since the row is gone: a runtime
+// that cannot stop the client is returned as a *SavedNotAppliedError, joined with a failed
+// removal's.
 func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")

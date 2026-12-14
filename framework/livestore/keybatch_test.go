@@ -18,7 +18,7 @@ const manyKeys = 40_000
 
 // TestRefreshReadsKeysInBatches checks that refreshes reaching more keys than one statement may
 // bind read every key: a team's refresh and a customer's re-read all the keys under them, a
-// refresh names the keys by ID, and a removed team's keys are re-read with the team cleared.
+// refresh names the keys by ID, and a removed team's keys are kept with the team cleared in memory.
 func TestRefreshReadsKeysInBatches(t *testing.T) {
 	ctx := context.Background()
 	store := governanceDB(t)
@@ -63,7 +63,7 @@ func TestRefreshReadsKeysInBatches(t *testing.T) {
 
 	require.NoError(t, db.Model(&tables.TableVirtualKey{}).Where("team_id = ?", "team-a").UpdateColumn("team_id", nil).Error)
 	require.NoError(t, db.Delete(&tables.TableTeam{ID: "team-a"}).Error)
-	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindTeam, ID: "team-a", Remove: true}}), "a removed team's re-read")
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindTeam, ID: "team-a", Remove: true}}), "a team's removal")
 	held := 0
 	cols.VirtualKeys.Range(func(k *registry.VirtualKey) bool {
 		if k.TeamID == "team-a" {

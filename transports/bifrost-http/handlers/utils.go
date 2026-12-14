@@ -604,7 +604,7 @@ func MissingDependency(handler, param string) error {
 
 // reloadGrantingVirtualKeys refreshes, in one batched reload through governanceManager, which is
 // never nil, the virtual keys holding a grant that a create or update of what they grant (an MCP
-// client, an agent) just touched; a delete's removal re-reads them through the live store's links.
+// client, an agent) just touched; a delete's removal clears them through the live store's links.
 // Each id is reloaded once and empty ids are skipped.
 // The change itself is already saved, so the reload's error is returned for the caller to answer:
 // the keys keep their previous records until it succeeds.

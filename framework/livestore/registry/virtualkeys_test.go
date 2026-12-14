@@ -251,6 +251,149 @@ func TestGrantSetIDFollowsContent(t *testing.T) {
 	require.NotEqual(t, SealGrantSet(empty).ID, SealGrantSet(nilSet).ID, "an empty list differs from none")
 }
 
+// grantSetForRemovals is the sealed grant set the Without tests take records out of: a provider
+// grant listing two keys, one granting every key and one listing a single key; two MCP grants of
+// client c1 on rows 3 and 9 and one of c2 holding no row; two virtual MCPs; two agents; and relay
+// grants listing two routes, every route, and a single route.
+func grantSetForRemovals() *GrantSet {
+	w := 0.5
+	return SealGrantSet(&GrantSet{
+		Providers: []ProviderGrant{
+			{Provider: "openai", Weight: &w, AllowedModels: schemas.WhiteList{"gpt-4o"}, KeyIDs: schemas.WhiteList{"key-1", "key-2"}},
+			{Provider: "anthropic", KeyIDs: schemas.WhiteList{"*"}},
+			{Provider: "mistral", KeyIDs: schemas.WhiteList{"key-3"}},
+		},
+		MCP: []MCPGrant{
+			{ClientRowID: 3, ClientID: "c1", Tools: schemas.WhiteList{"find"}},
+			{ClientRowID: 9, ClientID: "c1"},
+			{ClientID: "c2", Tools: schemas.WhiteList{"*"}},
+		},
+		VirtualMCPIDs: []uint{2, 5},
+		Agents:        []string{"planner", "writer"},
+		Relays: []schemas.RelayPermit{
+			{Relay: "stripe", Routes: schemas.WhiteList{"charge", "refund"}},
+			{Relay: "github", Routes: schemas.WhiteList{"*"}},
+			{Relay: "slack", Routes: schemas.WhiteList{"post"}},
+		},
+	})
+}
+
+// TestGrantSetWithoutDropsTheGrantsNamingTheRemovedRecord checks every Without method on a set that
+// names the removed record: the result is a new set, sealed with its content's ID, holding exactly
+// the grants the delete leaves (a key or route list that loses its last entry stays an empty list,
+// and a relay grant left with no route goes), and the set it was called on is unchanged.
+func TestGrantSetWithoutDropsTheGrantsNamingTheRemovedRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		without func(*GrantSet) *GrantSet
+		want    func(*GrantSet)
+	}{
+		{"WithoutProvider", func(g *GrantSet) *GrantSet { return g.WithoutProvider("openai") }, func(g *GrantSet) {
+			g.Providers = g.Providers[1:]
+		}},
+		{"WithoutKey of one of a grant's keys", func(g *GrantSet) *GrantSet { return g.WithoutKey("key-1") }, func(g *GrantSet) {
+			g.Providers[0].KeyIDs = schemas.WhiteList{"key-2"}
+		}},
+		{"WithoutKey of a grant's last key", func(g *GrantSet) *GrantSet { return g.WithoutKey("key-3") }, func(g *GrantSet) {
+			g.Providers[2].KeyIDs = schemas.WhiteList{}
+		}},
+		{"WithoutMCPClient of one row", func(g *GrantSet) *GrantSet { return g.WithoutMCPClient("c1", 3) }, func(g *GrantSet) {
+			g.MCP = g.MCP[1:]
+		}},
+		{"WithoutMCPClient with no row", func(g *GrantSet) *GrantSet { return g.WithoutMCPClient("c1", 0) }, func(g *GrantSet) {
+			g.MCP = g.MCP[2:]
+		}},
+		{"WithoutMCPClient of a grant holding no row", func(g *GrantSet) *GrantSet { return g.WithoutMCPClient("c2", 7) }, func(g *GrantSet) {
+			g.MCP = g.MCP[:2]
+		}},
+		{"WithoutAgent", func(g *GrantSet) *GrantSet { return g.WithoutAgent("planner") }, func(g *GrantSet) {
+			g.Agents = []string{"writer"}
+		}},
+		{"WithoutVirtualMCP", func(g *GrantSet) *GrantSet { return g.WithoutVirtualMCP(2) }, func(g *GrantSet) {
+			g.VirtualMCPIDs = []uint{5}
+		}},
+		{"WithoutRelay", func(g *GrantSet) *GrantSet { return g.WithoutRelay("stripe") }, func(g *GrantSet) {
+			g.Relays = g.Relays[1:]
+		}},
+		{"WithoutRelayRoute of one of a grant's routes", func(g *GrantSet) *GrantSet { return g.WithoutRelayRoute("stripe", "charge") }, func(g *GrantSet) {
+			g.Relays[0].Routes = schemas.WhiteList{"refund"}
+		}},
+		{"WithoutRelayRoute of a grant's last route", func(g *GrantSet) *GrantSet { return g.WithoutRelayRoute("slack", "post") }, func(g *GrantSet) {
+			g.Relays = g.Relays[:2]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := grantSetForRemovals()
+			got := tc.without(g)
+			want := grantSetForRemovals()
+			tc.want(want)
+			require.Equal(t, SealGrantSet(want), got, "the set the delete leaves, sealed")
+			require.NotSame(t, g, got)
+			require.NotEqual(t, g.ID, got.ID, "the new set has an ID of its own")
+			require.Equal(t, grantSetForRemovals(), g, "the set the method was called on is unchanged")
+		})
+	}
+}
+
+// TestGrantSetWithoutReturnsTheSameSetWhenNothingNamesTheRecord checks that every Without method
+// returns the set it was called on when no grant names the removed record, so owners sharing a set
+// keep sharing it: a record the set never names, a key or route a grant of every key or route
+// covers, an MCP grant of another row of the client, and a nil set, which stays nil.
+func TestGrantSetWithoutReturnsTheSameSetWhenNothingNamesTheRecord(t *testing.T) {
+	for name, without := range map[string]func(*GrantSet) *GrantSet{
+		"WithoutProvider of another provider":                  func(g *GrantSet) *GrantSet { return g.WithoutProvider("cohere") },
+		"WithoutKey of another key":                            func(g *GrantSet) *GrantSet { return g.WithoutKey("key-9") },
+		"WithoutKey of a key only an every-key grant covers":   func(g *GrantSet) *GrantSet { return g.WithoutKey("key-a") },
+		"WithoutKey never empties an every-key grant":          func(g *GrantSet) *GrantSet { return g.WithoutKey("*") },
+		"WithoutMCPClient of another client":                   func(g *GrantSet) *GrantSet { return g.WithoutMCPClient("c3", 0) },
+		"WithoutMCPClient of another row":                      func(g *GrantSet) *GrantSet { return g.WithoutMCPClient("c1", 4) },
+		"WithoutAgent of another agent":                        func(g *GrantSet) *GrantSet { return g.WithoutAgent("reviewer") },
+		"WithoutVirtualMCP of another virtual MCP":             func(g *GrantSet) *GrantSet { return g.WithoutVirtualMCP(7) },
+		"WithoutRelay of another relay":                        func(g *GrantSet) *GrantSet { return g.WithoutRelay("discord") },
+		"WithoutRelayRoute of an every-route grant":            func(g *GrantSet) *GrantSet { return g.WithoutRelayRoute("github", "issues") },
+		"WithoutRelayRoute never empties an every-route grant": func(g *GrantSet) *GrantSet { return g.WithoutRelayRoute("github", "*") },
+		"WithoutRelayRoute of a route no grant lists":          func(g *GrantSet) *GrantSet { return g.WithoutRelayRoute("stripe", "payout") },
+	} {
+		g := grantSetForRemovals()
+		require.Same(t, g, without(g), name)
+		require.Equal(t, grantSetForRemovals(), g, "%s left the set as it was", name)
+		require.Nil(t, without(nil), "%s of a nil set", name)
+	}
+}
+
+// TestGrantSetWithoutKeepsAnEmptiedListAList checks the list forms a Without method leaves when it
+// takes out a list's last entry: the provider, MCP, agent and relay lists stay empty lists, as a
+// loader builds them for an owner whose grant rows were read and found none, and the virtual MCP
+// IDs become nil, as a loader leaves them for an owner with none assigned.
+func TestGrantSetWithoutKeepsAnEmptiedListAList(t *testing.T) {
+	one := func() *GrantSet {
+		return SealGrantSet(&GrantSet{
+			Providers:     []ProviderGrant{{Provider: "openai", KeyIDs: schemas.WhiteList{"*"}}},
+			MCP:           []MCPGrant{{ClientRowID: 3, ClientID: "c1"}},
+			VirtualMCPIDs: []uint{2},
+			Agents:        []string{"planner"},
+			Relays:        []schemas.RelayPermit{{Relay: "stripe", Routes: schemas.WhiteList{"charge"}}},
+		})
+	}
+	g := one().WithoutProvider("openai")
+	require.NotNil(t, g.Providers)
+	require.Empty(t, g.Providers)
+	g = one().WithoutMCPClient("c1", 3)
+	require.NotNil(t, g.MCP)
+	require.Empty(t, g.MCP)
+	g = one().WithoutAgent("planner")
+	require.NotNil(t, g.Agents)
+	require.Empty(t, g.Agents)
+	g = one().WithoutRelay("stripe")
+	require.NotNil(t, g.Relays)
+	require.Empty(t, g.Relays)
+	g = one().WithoutRelayRoute("stripe", "charge")
+	require.NotNil(t, g.Relays)
+	require.Empty(t, g.Relays)
+	g = one().WithoutVirtualMCP(2)
+	require.Nil(t, g.VirtualMCPIDs)
+}
+
 // TestEveryGrantSetFieldChangesTheID guards SealGrantSet against a field it does not hash. Sets
 // equal in their ID share one interned copy, so a field left out of the ID would hand one holder
 // another's grants. Every field of GrantSet, ProviderGrant and MCPGrant must be changed by some

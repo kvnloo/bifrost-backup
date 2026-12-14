@@ -311,8 +311,8 @@ func (h *VirtualMCPHandler) updateVirtualMCP(ctx *fasthttp.RequestCtx) {
 }
 
 // deleteVirtualMCP handles DELETE /api/mcp/virtual-mcps/{id}: it deletes the definition, which cascades
-// over the keys' assignments of it, then drops it from memory and re-reads the keys the delete's
-// transaction found assigned it, so no key record keeps the deleted ID.
+// over the keys' assignments of it, then drops it from memory, which clears it from the keys it was
+// assigned to through the live store's links, so no key record keeps the deleted ID.
 func (h *VirtualMCPHandler) deleteVirtualMCP(ctx *fasthttp.RequestCtx) {
 	id, ok := h.parseID(ctx)
 	if !ok {

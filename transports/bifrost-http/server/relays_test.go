@@ -312,12 +312,11 @@ func TestARelayRemovedWhileARebuildRunsIsNotServed(t *testing.T) {
 	}
 }
 
-// TestRelayRemoveDropsTheRecordWithoutReadingIt checks that RemoveRelay drops a deleted relay's
-// record by name, and stops serving it, with every read failing: with no key granting it, it reads
-// nothing and succeeds, and with a key that held a grant of the relay the record still leaves while
-// the key's failed re-read, through the grant link, is returned as saved but not loaded and the key
-// keeps its previous record.
-func TestRelayRemoveDropsTheRecordWithoutReadingIt(t *testing.T) {
+// TestRelayRemoveDropsTheRecordAndClearsItsGrantsWithoutReading checks that RemoveRelay drops a
+// deleted relay's record by name, and stops serving it, with every read failing: it reads nothing
+// and succeeds, and a key that held a grant of the relay is cleared of it in memory, through the
+// grant link, with no read.
+func TestRelayRemoveDropsTheRecordAndClearsItsGrantsWithoutReading(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		granted bool
@@ -346,18 +345,17 @@ func TestRelayRemoveDropsTheRecordWithoutReadingIt(t *testing.T) {
 			err := server.RemoveRelay(shortDeadline(t), "search")
 			reads.left.Store(0)
 
+			require.NoError(t, err, "the removal reads nothing, so the unreadable database does not fail it")
+			require.Zero(t, reads.failed.Load(), "the removal made no read")
 			_, ok = liveRelay(server, "search")
 			require.False(t, ok, "the record leaves memory without a read")
 			require.Empty(t, server.Client.RelayNames(), "the relay is no longer served")
 			if !tc.granted {
-				require.NoError(t, err, "removing the record reads nothing")
 				return
 			}
-			require.Error(t, err)
-			require.True(t, lib.IsSavedNotApplied(err), "the error says the delete is saved: %v", err)
 			key, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
-			require.True(t, ok)
-			require.Equal(t, []string{"search"}, registry.GrantedRelays(key.Grants), "the key keeps its previous record")
+			require.True(t, ok, "the key that held a grant of the relay stays in memory")
+			require.Empty(t, registry.GrantedRelays(key.Grants), "the key is cleared of the relay in memory")
 		})
 	}
 }
@@ -430,13 +428,16 @@ func TestRelayCreateWhoseEndpointDoesNotCompileOnceStoredIsKept(t *testing.T) {
 	require.Equal(t, []string{"search"}, server.Client.RelayNames(), "a reload once the proxy reads again serves the relay")
 }
 
-// TestRelayEditThatDropsARouteRereadsTheKeysGrantedIt checks the relay update route when an edit
-// removes a route, whose write prunes the route from the grants naming it: those keys follow in
-// memory, so a key granted only that route loses its grant of the relay, as its row does, and a
-// key granted every route keeps its grant. An edit that sends every route back by ID changes
-// neither key.
-func TestRelayEditThatDropsARouteRereadsTheKeysGrantedIt(t *testing.T) {
-	server, _ := relayServer(t)
+// TestRelayEditThatDropsARouteClearsItFromTheKeysGrantedIt checks the relay update route when an
+// edit removes a route, whose write prunes the route from the grants naming it: those keys follow in
+// memory, cleared of the route through its link with no read of the keys, so a key granted only
+// that route loses its grant of the relay, as its row does, and a key granted every route keeps its
+// grant. An edit that sends every route back by ID changes neither key.
+func TestRelayEditThatDropsARouteClearsItFromTheKeysGrantedIt(t *testing.T) {
+	server, _ := governedServer(t)
+	keyReads := &readFailures{table: configstoreTables.TableVirtualKey{}.TableName()}
+	keyReads.install(t, server.Config.ConfigStore.DB())
+	buildRelayClient(t, server, server.RelaysConfig())
 	ctx := context.Background()
 	routes := relayRoutes(t, server)
 	const relayFields = `"base_url":"https://search.example.com","auth":{"type":"bearer"},"credential":{"value":"sk-search"}`
@@ -466,16 +467,19 @@ func TestRelayEditThatDropsARouteRereadsTheKeysGrantedIt(t *testing.T) {
 	require.Equal(t, []schemas.RelayPermit{{Relay: "search", Routes: schemas.WhiteList{extract}}}, grants("vk-route"), "an edit that keeps every route keeps the grant")
 	require.Equal(t, every, grants("vk-every"))
 
+	keyReads.left.Store(-1)
 	drop := serveRelayRoute(routes, fasthttp.MethodPut, "/api/relays/search", `{`+relayFields+`,"routes":[`+route(search, "/search")+`]}`)
+	keyReads.left.Store(0)
 	require.Equal(t, fasthttp.StatusOK, drop.Response.StatusCode(), string(drop.Response.Body()))
+	require.Zero(t, keyReads.failed.Load(), "the keys are cleared of the dropped route without a read")
 	require.Empty(t, grants("vk-route"), "the key granted only the dropped route loses its grant, as its row does")
 	require.Equal(t, every, grants("vk-every"), "a key granted every route keeps its grant")
 }
 
 // TestRelayChangesReachMemoryBeforeTheRelayRuntimeIsBuilt checks a relay change applied before the
 // relay runtime is built: the record still follows the row (a reload loads it, a removal drops it
-// and re-reads the keys that granted the relay), so the runtime built afterwards from the account
-// serves what the database holds, and each call still says the runtime did not follow.
+// and clears it from the keys that granted the relay), so the runtime built afterwards from the
+// account serves what the database holds, and each call still says the runtime did not follow.
 func TestRelayChangesReachMemoryBeforeTheRelayRuntimeIsBuilt(t *testing.T) {
 	server, _ := governedServer(t)
 	ctx := context.Background()
@@ -497,7 +501,7 @@ func TestRelayChangesReachMemoryBeforeTheRelayRuntimeIsBuilt(t *testing.T) {
 	require.False(t, ok, "the record is dropped before the runtime exists")
 	key, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 	require.True(t, ok)
-	require.Empty(t, registry.GrantedRelays(key.Grants), "the key that granted the relay is re-read")
+	require.Empty(t, registry.GrantedRelays(key.Grants), "the key that granted the relay is cleared of it")
 
 	buildRelayClient(t, server, server.RelaysConfig())
 	require.Empty(t, server.Client.RelayNames(), "the runtime built afterwards does not serve the removed relay")

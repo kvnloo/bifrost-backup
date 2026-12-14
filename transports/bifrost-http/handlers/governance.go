@@ -64,8 +64,9 @@ type GovernanceManager interface {
 	AdoptCalendarAlignmentInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error
 	// RemoveVirtualKey, RemoveTeam, RemoveCustomer, RemoveModelConfig and RemoveVirtualMCP make memory
 	// follow a delete the handler committed: the deleted record is dropped without reading its row,
-	// and the live store follows its links in the same refresh, removing the records it owns and
-	// re-reading the records that named it; the caches bound to the record are evicted on every exit.
+	// and the live store follows its links in the same publish, removing the records it owns and
+	// clearing the records that named it in memory; the caches bound to the record are evicted on
+	// every exit.
 	// A failure means memory did not follow the saved delete.
 	RemoveVirtualKey(ctx context.Context, id string) error
 	// OverlayLiveUsage gives the budgets and rate limits a response shows, rows read from the
@@ -4113,7 +4114,8 @@ func (h *GovernanceHandler) deleteTeam(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "team.deleted", "team", team.ID, team.Name, auditTeam(team), nil)
-	// The row goes first: the keys the delete cleared the team from are re-read, and no longer name it.
+	// The removal clears the team from the keys under it in memory, as the delete cleared it from
+	// their rows.
 	if err := h.manager.RemoveTeam(ctx, team.ID); err != nil {
 		logger.Error("failed to remove team %s from memory after its delete: %v", team.ID, err)
 		SendReloadFailure(ctx, "Team deleted")
@@ -4533,8 +4535,8 @@ func (h *GovernanceHandler) deleteCustomer(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "customer.deleted", "customer", customer.ID, customer.Name, auditCustomer(customer), nil)
-	// The row goes first: the keys and teams the delete cleared the customer from are re-read, and no
-	// longer name it.
+	// The removal clears the customer from the keys and teams under it in memory, as the delete
+	// cleared it from their rows.
 	if err := h.manager.RemoveCustomer(ctx, customer.ID); err != nil {
 		logger.Error("failed to remove customer %s from memory after its delete: %v", customer.ID, err)
 		SendReloadFailure(ctx, "Customer deleted")

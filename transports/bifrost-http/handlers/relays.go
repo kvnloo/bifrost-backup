@@ -59,8 +59,8 @@ type RelayManager interface {
 	ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error
 	// RemoveRelay makes memory and the runtime follow a relay delete the handler committed: the
 	// runtime stops serving the relay, its record is dropped without reading the database, and the
-	// virtual keys that held a grant of it are re-read. A failure means memory did not follow the
-	// saved delete.
+	// virtual keys that held a grant of it are cleared of it in memory. A failure means memory did not
+	// follow the saved delete.
 	RemoveRelay(ctx context.Context, name string) error
 	// ServeRelay relays one caller request to the relay in.Endpoint names, running the Relays hooks
 	// around it; a refusal before the hooks (unknown relay, no route, unmeasurable body) comes back
@@ -344,7 +344,7 @@ func auditView(view relayView) relayView {
 
 // delete handles DELETE /api/relays/{name}: the relay and its grants are deleted and recorded; then
 // the manager stops serving it and drops its record, and the keys that held a grant of it are
-// re-read. A delete saved whose re-read failed is answered with SendReloadFailure.
+// cleared of it in memory. A delete saved whose removal failed is answered with SendReloadFailure.
 func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()

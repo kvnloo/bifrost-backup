@@ -224,6 +224,16 @@ func TestRetryErrorsWithinComposesWithTheOtherRetries(t *testing.T) {
 // pin is a record on a SetNull link to a group: deleting the group clears its reference.
 type pin struct{ ID, GroupID string }
 
+// pinWithoutGroup clears p's group, as deleting a group's row nulls group_id on its pins.
+func pinWithoutGroup(p *pin, removed Removed) (*pin, []Ref) {
+	if p.GroupID != removed.ID {
+		return p, nil
+	}
+	next := *p
+	next.GroupID = ""
+	return &next, nil
+}
+
 // registerPins registers pins on f's store beside the fixture's kinds, on a SetNull link to groups,
 // over rows p1 and p2 in g1 and p3 in g2. read runs before each pins ByID read with the IDs it
 // reads; an error it returns fails the read.
@@ -261,7 +271,7 @@ func registerPins(t *testing.T, f *fixture, read func(ids []string) error) *Coll
 	pins, err := f.s.Register(Kind("pin"), []Kind{"group"}, load,
 		ChildOf(Kind("group"), func(p *pin) string { return p.GroupID }, func(ctx context.Context, db *gorm.DB, groupIDs []string) ([]*pin, error) {
 			return scan(ctx, db, "group_id IN ?", groupIDs)
-		}, SetNull))
+		}, SetNull(pinWithoutGroup)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,24 +289,20 @@ func deleteGroupWithPins(t *testing.T, db *gorm.DB, id string) {
 	)
 }
 
-// TestRemovePublishesBeforeItsHoldersAreReread checks that a Remove ref drops its record and its
-// Cascade children even when the re-read of its SetNull children fails, returning that read's
-// error, and that those children are re-read with the call's retry options. A read of another row
-// in the same call that fails does not hold the removal back either.
-func TestRemovePublishesBeforeItsHoldersAreReread(t *testing.T) {
+// TestARemovalClearsItsSetNullChildrenWithoutReadingThem checks that a Remove ref drops its record
+// and its Cascade children and clears its SetNull children in memory, with every read of those
+// children failing and none made, and that a failed read of another row in the same call holds
+// none of it back.
+func TestARemovalClearsItsSetNullChildrenWithoutReadingThem(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	f.seed(t)
-	var pinFailures, pinReads atomic.Int32
+	var pinReads atomic.Int32
 	pins := registerPins(t, f, func([]string) error {
 		pinReads.Add(1)
-		if pinFailures.Add(-1) >= 0 {
-			return errors.New("pin read failed")
-		}
-		return nil
+		return errors.New("pin read failed")
 	})
 	f.load(t)
-	deleteGroup := func(id string) { deleteGroupWithPins(t, f.db, id) }
 	held := func(kind Kind, id string) bool {
 		switch kind {
 		case "group":
@@ -310,60 +316,50 @@ func TestRemovePublishesBeforeItsHoldersAreReread(t *testing.T) {
 		return ok
 	}
 
-	// Every read of the holders fails: the group and its items go anyway, and the error is returned.
-	deleteGroup("g1")
-	pinFailures.Store(math.MaxInt32)
-	err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g1", Remove: true}})
-	if err == nil || !strings.Contains(err.Error(), "pin read failed") {
-		t.Fatalf("Refresh = %v, want the holder read's error", err)
+	deleteGroupWithPins(t, f.db, "g1")
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g1", Remove: true}}); err != nil {
+		t.Fatalf("Refresh = %v, want the removal to read nothing that can fail", err)
 	}
 	if held("group", "g1") || held("item", "i1") || held("item", "i2") {
-		t.Fatalf("a failed holder read kept the removal back: g1 %v, i1 %v, i2 %v", held("group", "g1"), held("item", "i1"), held("item", "i2"))
+		t.Fatalf("the removal did not publish: g1 %v, i1 %v, i2 %v", held("group", "g1"), held("item", "i1"), held("item", "i2"))
 	}
-	if p, ok := pins.Get("p1"); !ok || p.GroupID != "g1" {
-		t.Fatalf("p1 = %+v, %v; want it kept as it was, since its re-read failed", p, ok)
+	for _, id := range []string{"p1", "p2"} {
+		if p, ok := pins.Get(id); !ok || p.GroupID != "" {
+			t.Fatalf("%s = %+v, %v; want it kept with the removed group cleared", id, p, ok)
+		}
 	}
-	pinFailures.Store(0)
-	if err := f.s.Refresh(ctx, []Ref{{Kind: "pin", ID: "p1"}}); err != nil {
-		t.Fatal(err)
+	if p, ok := pins.Get("p3"); !ok || p.GroupID != "g2" {
+		t.Fatalf("p3 = %+v, %v; want it left under g2", p, ok)
 	}
-	if p, _ := pins.Get("p1"); p.GroupID != "" {
-		t.Fatalf("p1 = %+v, want its next refresh to clear the reference", p)
-	}
-
-	// The holders are re-read with the call's options: one failure, then a retry that succeeds.
-	deleteGroup("g2")
-	pinFailures.Store(1)
-	pinReads.Store(0)
-	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g2", Remove: true}}, RetryErrors(2, time.Millisecond)); err != nil {
-		t.Fatalf("Refresh = %v, want the retry to re-read the holder", err)
-	}
-	if held("group", "g2") || held("item", "i3") {
-		t.Fatal("the removal of g2 or its item did not publish")
-	}
-	if p, ok := pins.Get("p3"); !ok || p.GroupID != "" || pinReads.Load() != 2 {
-		t.Fatalf("p3 = %+v, %v after %d reads; want it re-read by a retry with the reference cleared", p, ok, pinReads.Load())
+	if n := pinReads.Load(); n != 0 {
+		t.Fatalf("the removal read pins %d times, want none", n)
 	}
 
 	// A failed read of another row in the same call does not hold the removal back.
-	deleteGroup("g3")
+	deleteGroupWithPins(t, f.db, "g2")
 	failReads(f, math.MaxInt32, nil)
-	err = f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g3", Remove: true}, {Kind: "group", ID: "g9"}})
+	err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g2", Remove: true}, {Kind: "group", ID: "g9"}})
 	f.readErr.Store(nil)
 	if err == nil || !strings.Contains(err.Error(), "read failed") {
 		t.Fatalf("Refresh = %v, want the other row's read error", err)
 	}
-	if held("group", "g3") {
-		t.Fatal("a failed read of another row kept the removal of g3 back")
+	if held("group", "g2") || held("item", "i3") {
+		t.Fatal("a failed read of another row kept the removal of g2 back")
+	}
+	if p, ok := pins.Get("p3"); !ok || p.GroupID != "" {
+		t.Fatalf("p3 = %+v, %v; want it kept with the removed group cleared", p, ok)
+	}
+	if n := pinReads.Load(); n != 0 {
+		t.Fatalf("the removals read pins %d times, want none", n)
 	}
 }
 
-// TestARemovedRecordsSetNullChildTheCallerNamesIsReadOnce checks that a ref passed beside a Remove
-// ref, for a record memory holds as a SetNull child of the removed one, is read once, with the
-// removed record's other SetNull children: a row still there is published with the reference
-// cleared, and a row that is gone removes its record and is not reported missing, as for any
-// SetNull child whose row is gone.
-func TestARemovedRecordsSetNullChildTheCallerNamesIsReadOnce(t *testing.T) {
+// TestASetNullChildTheCallerNamesBesideItsParentsRemovalIsReadOnce checks that a ref passed beside
+// a Remove ref, for a record memory holds as a SetNull child of the removed one, is read once,
+// after the removal cleared it, while the removed record's other SetNull children are cleared with
+// no read: a row still there is published with the reference cleared, and a row that is gone
+// removes its record and is not reported missing, as for any held record whose row is gone.
+func TestASetNullChildTheCallerNamesBesideItsParentsRemovalIsReadOnce(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	f.seed(t)
@@ -391,6 +387,9 @@ func TestARemovedRecordsSetNullChildTheCallerNamesIsReadOnce(t *testing.T) {
 	if n := readsOf("p1"); n != 1 {
 		t.Fatalf("p1 was read %d times, want once", n)
 	}
+	if n := readsOf("p2"); n != 0 {
+		t.Fatalf("p2 was read %d times, want it cleared with no read", n)
+	}
 	for _, id := range []string{"p1", "p2"} {
 		if p, ok := pins.Get(id); !ok || p.GroupID != "" {
 			t.Fatalf("%s = %+v, %v; want it kept with the removed group cleared", id, p, ok)
@@ -398,7 +397,9 @@ func TestARemovedRecordsSetNullChildTheCallerNamesIsReadOnce(t *testing.T) {
 	}
 
 	deleteGroupWithPins(t, f.db, "g2")
-	execAll(t, f.db, "DELETE FROM pins WHERE id = 'p3'")
+	if err := f.db.Table("pins").Where("id = ?", "p3").Delete(map[string]any{}).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g2", Remove: true}, {Kind: "pin", ID: "p3"}}, RetryMissing(1, time.Millisecond)); err != nil {
 		t.Fatalf("Refresh = %v, want p3's row gone to remove its record without reporting it missing", err)
 	}

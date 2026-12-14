@@ -77,11 +77,11 @@ func newBatchFixture(t *testing.T, size int) *batchFixture {
 	if size > 0 {
 		opts = append(opts, ReadInBatches[item](size),
 			ChildIDsOf(Kind("group"), groupOf, itemIDsWhere("group_id"), Cascade),
-			ChildIDsOf(Kind("owner"), ownerOf, itemIDsWhere("owner_id"), SetNull))
+			ChildIDsOf(Kind("owner"), ownerOf, itemIDsWhere("owner_id"), SetNull(itemWithoutOwner)))
 	} else {
 		opts = append(opts,
 			ChildOf(Kind("group"), groupOf, itemsWhere("group_id"), Cascade),
-			ChildOf(Kind("owner"), ownerOf, itemsWhere("owner_id"), SetNull))
+			ChildOf(Kind("owner"), ownerOf, itemsWhere("owner_id"), SetNull(itemWithoutOwner)))
 	}
 	if f.items, err = f.s.Register(Kind("item"), []Kind{"group", "owner"}, items, opts...); err != nil {
 		t.Fatal(err)
@@ -189,8 +189,9 @@ func requireBatched(t *testing.T, what string, calls [][]string, size int) {
 
 // TestReadInBatchesSplitsEveryReadByID checks that a collection read in batches never hands its
 // ByID more IDs than the batch size, on a refresh, its RetryMissing and RetryErrors retries, a
-// parent's refresh through ChildIDsOf, the re-read of a held child that moved, the re-read of a
-// removed parent's SetNull children, and the re-read of records holding a contested unique key.
+// parent's refresh through ChildIDsOf, the re-read of a held child that moved, and the re-read of
+// records holding a contested unique key; and that a removed parent's SetNull children are cleared
+// in memory with no read at all.
 func TestReadInBatchesSplitsEveryReadByID(t *testing.T) {
 	const size = 2
 	ctx := context.Background()
@@ -280,13 +281,36 @@ func TestReadInBatchesSplitsEveryReadByID(t *testing.T) {
 		}
 	}
 
+	// i3 names another owner, which the removal of o1 must leave as it is.
+	mustCreate(t, f.db, &ownerRow{ID: "o2", Name: "owner two"})
+	if err := f.db.Model(&itemRow{}).Where("id = ?", "i3").Update("owner_id", "o2").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "owner", ID: "o2"}, {Kind: "item", ID: "i3"}}); err != nil {
+		t.Fatal(err)
+	}
+	f.reads()
 	if err := f.db.Model(&itemRow{}).Where("owner_id = ?", "o1").Update("owner_id", nil).Error; err != nil {
 		t.Fatal(err)
 	}
+	queries := countQueries(t, f.db)
 	if err := f.s.Refresh(ctx, []Ref{{Kind: "owner", ID: "o1", Remove: true}}); err != nil {
 		t.Fatal(err)
 	}
-	requireBatched(t, "the re-read of SetNull children", f.reads(), size)
+	if calls := f.reads(); len(calls) != 0 {
+		t.Fatalf("the removal of o1 read items %v, want its SetNull children cleared with no read", calls)
+	}
+	if got := queries(); len(got) != 0 {
+		t.Fatalf("the removal of o1 queried %v, want no query of any kind", got)
+	}
+	for i := range 3 {
+		if it, ok := f.items.Get(fmt.Sprintf("i%d", i)); !ok || it.OwnerID != "" {
+			t.Fatalf("i%d = %+v, %v; want it kept with the removed owner cleared", i, it, ok)
+		}
+	}
+	if it, ok := f.items.Get("i3"); !ok || it.OwnerID != "o2" {
+		t.Fatalf("i3 = %+v, %v; want it still naming o2", it, ok)
+	}
 
 	// i0, i1 and i2 take the labels i4, i5 and i6 hold in memory, whose rows moved on to new labels:
 	// the store re-reads the three holders to settle the contested keys.
@@ -317,8 +341,8 @@ func TestReadInBatchesSplitsEveryReadByID(t *testing.T) {
 
 // TestChildIDsOfMatchesChildOf checks that a link declared with ChildIDsOf leaves the same records as
 // one declared with ChildOf: a new child found through its parent, a deleted one dropped, a moved
-// one kept under its new parent, SetNull children re-read with the reference cleared, and Cascade
-// children removed with their parent.
+// one kept under its new parent, SetNull children cleared in memory when their parent is removed,
+// and Cascade children removed with their parent.
 func TestChildIDsOfMatchesChildOf(t *testing.T) {
 	ctx := context.Background()
 	stores := map[string]*batchFixture{"ChildOf": newBatchFixture(t, 0), "ChildIDsOf": newBatchFixture(t, 2)}
