@@ -135,6 +135,32 @@ func TestCreateBifrostContextFromHeaders_BaggageSessionIDSetsGrouping(t *testing
 	}
 }
 
+// The upgrade headers carry the session the way an HTTP request's headers do: x-bf-session-id
+// wins over a harness session header, and an over-long value is ignored.
+func TestCreateBifrostContextFromHeaders_ResolvesSessionID(t *testing.T) {
+	cases := map[string]struct {
+		headers map[string][]string
+		want    string
+	}{
+		"explicit header":       {headers: map[string][]string{"x-bf-session-id": {"ws-session-1"}}, want: "ws-session-1"},
+		"harness header":        {headers: map[string][]string{"x-claude-code-session-id": {"cc-session-1"}}, want: "cc-session-1"},
+		"explicit over harness": {headers: map[string][]string{"x-bf-session-id": {"ws-session-1"}, "x-claude-code-session-id": {"cc-session-1"}}, want: "ws-session-1"},
+		"over-long value":       {headers: map[string][]string{"x-bf-session-id": {strings.Repeat("s", schemas.MaxSessionIDLength+1)}}},
+		"no session header":     {headers: map[string][]string{"user-agent": {"codex"}}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{headers: tc.headers})
+			defer cancel()
+
+			got, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
+			if got != tc.want {
+				t.Fatalf("session id = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // A connection settles its identity at upgrade the way an HTTP request does at conversion, so
 // governance sees a settled request whether or not a key was presented.
 func TestCreateBifrostContextFromHeaders_SettlesIdentity(t *testing.T) {

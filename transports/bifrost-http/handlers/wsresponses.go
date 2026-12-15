@@ -933,6 +933,12 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 			}
 		}
 		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, requestHeaders)
+		// Same resolver as the HTTP conversion in lib/ctx.go: x-bf-session-id, else a
+		// harness session header. Session affinity, the complexity session tier and log
+		// grouping read this key on every turn of the connection.
+		if sessionID := lib.ResolveSessionIDFromHeaders(requestHeaders); sessionID != "" {
+			ctx.SetValue(schemas.BifrostContextKeySessionID, sessionID)
+		}
 	}
 
 	if sessionID := lib.ParseSessionIDFromBaggage(setupHeaders.baggage); sessionID != "" {
