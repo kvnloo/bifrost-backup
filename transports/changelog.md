@@ -1,5 +1,3 @@
-[fix]: bound graceful shutdown by its 30s timeout so an open stream no longer blocks exit (#11278) [@ronaksingh27](https://github.com/ronaksingh27)
-
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
@@ -81,6 +79,8 @@
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
 
 ## 🐞 Fixed
+
+- **Bounded HTTP shutdown** - On SIGINT/SIGTERM the HTTP drain now stops after 30 seconds instead of waiting indefinitely for open streams, and cleanup gets its own 30-second budget afterwards, so a long-lived stream no longer blocks exit until the runtime sends SIGKILL (#11278).
 
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
