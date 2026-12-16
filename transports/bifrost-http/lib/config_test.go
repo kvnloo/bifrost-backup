@@ -17201,6 +17201,162 @@ func TestSQLite_SourceOfTruthConfigJSON_PruneRollsBackWithTheWrites(t *testing.T
 	assert.Equal(t, []string{"old-budget"}, budgets, "the budget write survived the rollback")
 }
 
+// TestSQLite_SourceOfTruthConfigJSON_ReplacementKeyTakesTheDroppedKeysValueOrName: a key given a new id in
+// config.json while keeping its value or name replaces the stored one. v2.9.2 wrote the new key before
+// pruning the old one, so the insert hit the unique value or name and startup stopped.
+func TestSQLite_SourceOfTruthConfigJSON_ReplacementKeyTakesTheDroppedKeysValueOrName(t *testing.T) {
+	for _, tc := range []struct{ name, newName, newValue string }{
+		{"same value", "team-b", "sk-bf-same"},
+		{"same name", "team-a", "sk-bf-other"},
+		{"same value and name", "team-a", "sk-bf-same"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+			}}, nil)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-new", Name: tc.newName, Value: *schemas.NewSecretVar(tc.newValue), IsActive: schemas.Ptr(true)},
+			}}, nil)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+			var stored []tables.TableVirtualKey
+			require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+			require.Len(t, stored, 1)
+			assert.Equal(t, "vk-new", stored[0].ID)
+			assert.Equal(t, tc.newName, stored[0].Name)
+			assert.Equal(t, tc.newValue, stored[0].Value.GetValue())
+		})
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_GuardedKeyIsNotDeletedEarly: a key the prune guard protects stays,
+// as the prune leaves it.
+func TestSQLite_SourceOfTruthConfigJSON_GuardedKeyIsNotDeletedEarly(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true)},
+		{ID: "vk-dropped", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, []string) (map[string]bool, error) {
+		return map[string]bool{"vk-guarded": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-guarded", "vk-new"}, ids)
+}
+
+// TestSQLite_DefaultMode_ReplacementKeyWithTheStoredValueStillFails: without source of truth the file
+// deletes nothing, so the stored key keeps its value and the new key collides, as in v2.9.2.
+func TestSQLite_DefaultMode_ReplacementKeyWithTheStoredValueStillFails(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, "", configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "team-b", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Len(t, log.Fatals(), 1)
+	assert.Contains(t, log.Fatals()[0], "failed to create virtual key vk-new")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-old"}, ids)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_EarlyKeyDeleteRollsBackWithTheSync: a failure later in the sync, after
+// the replacement key is written, rolls back the delete of the dropped key along with the replacement's create.
+func TestSQLite_SourceOfTruthConfigJSON_EarlyKeyDeleteRollsBackWithTheSync(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true),
+			Budgets: []tables.TableBudget{{ID: "vk-old-budget", MaxLimit: 10, ResetDuration: "1M"}}}},
+		Budgets: []tables.TableBudget{{ID: "old-budget", MaxLimit: 10, ResetDuration: "1M"}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	require.NoError(t, config.ConfigStore.DB().Exec("UPDATE governance_budgets SET current_usage = 7 WHERE id = ?", "vk-old-budget").Error)
+	config.Close(ctx)
+
+	// A budget delete fails only once vk-new is written in the transaction: the prune's delete of the
+	// undeclared budget, not the early delete of vk-old, which runs before any key is written.
+	firedAfterReplacement := false
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Delete().Before("gorm:delete").Register("test:fail_late", func(tx *gorm.DB) {
+			if tx.Statement.Table != "governance_budgets" {
+				return
+			}
+			var n int64
+			row := tx.Statement.ConnPool.QueryRowContext(tx.Statement.Context, "SELECT COUNT(*) FROM governance_virtual_keys WHERE id = ?", "vk-new")
+			if row.Scan(&n) == nil && n == 1 {
+				firedAfterReplacement = true
+				_ = tx.AddError(errors.New("injected late failure"))
+			}
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-new", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)}},
+	}, nil)
+	defer config.Close(ctx)
+	require.True(t, firedAfterReplacement, "the failure hit before the replacement key was written")
+	require.Len(t, log.Fatals(), 1)
+	assert.Contains(t, log.Fatals()[0], "injected late failure")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-old"}, ids, "the early delete or the replacement survived the rollback")
+	var budget tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "vk-old-budget").Error, "vk-old's budget was not restored")
+	assert.EqualValues(t, 7, budget.CurrentUsage)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_KeyMatchedByNameIsNotDeletedEarly: an entry without an id takes the
+// stored key of its name, as the sync has always done, so that key is not a dropped key and keeps its id
+// and value.
+func TestSQLite_SourceOfTruthConfigJSON_KeyMatchedByNameIsNotDeletedEarly(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-old"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{Name: "team-a", IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var stored []tables.TableVirtualKey
+	require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+	require.Len(t, stored, 1)
+	assert.Equal(t, "vk-old", stored[0].ID)
+	assert.Equal(t, "sk-bf-old", stored[0].Value.GetValue(), "the key's value changed, so its credential stops working")
+}
+
 // TestSQLite_GovernanceSyncRetriesTransactionConflicts: a deadlock or serialization failure aborts the
 // sync's transaction on Postgres, so the sync runs again from an untouched copy of the file and a fresh
 // store read. Any other error, or the last failed attempt, stays fatal. The error is injected with a

@@ -4534,6 +4534,19 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			return fmt.Errorf("failed to read governance config from store: %w", err)
 		}
 		firstImport = snapshot == nil
+		if snapshot != nil && configData.isConfigJSONSourceOfTruth() {
+			// Keys the file dropped go before any write, so a replacement can take their value or name;
+			// the transaction keeps the delete and the writes all-or-nothing.
+			deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, snapshot, configData)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				if snapshot, err = config.ConfigStore.GetGovernanceConfig(ctx, tx); err != nil {
+					return fmt.Errorf("failed to read governance config from store: %w", err)
+				}
+			}
+		}
 		if snapshot == nil {
 			// Nothing stored yet: merge against an empty snapshot so the first import follows the same
 			// id normalization and persistence path.
@@ -5378,6 +5391,51 @@ func runConfigStoreReadyHook(ctx context.Context, store configstore.ConfigStore)
 		return
 	}
 	hook(ctx, store)
+}
+
+// deleteDroppedVirtualKeys deletes, under source of truth, the stored virtual keys the prune would delete
+// (absent from config.json and not protected by the prune guard) before the sync writes any key, and
+// reports whether it deleted any. It locks the governance limits first, in the order every writer uses.
+func deleteDroppedVirtualKeys(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, stored *configstore.GovernanceConfig, configData *ConfigData) (bool, error) {
+	// An entry without an id takes the stored key of its name later in the sync, so that key is not dropped.
+	adopted := virtualKeysAdoptedByName(stored.VirtualKeys, configData.Governance.VirtualKeys)
+	candidates := slices.DeleteFunc(virtualKeyPruneCandidates(stored.VirtualKeys, configData), func(id string) bool { return adopted[id] })
+	if len(candidates) == 0 {
+		return false, nil
+	}
+	protected := resolveProtectedVirtualKeys(ctx, store, candidates)
+	if err := lockGovernanceLimits(ctx, store, tx, stored, configData.Governance); err != nil {
+		return false, err
+	}
+	deleted := false
+	for _, vkID := range candidates {
+		if protected[vkID] {
+			continue
+		}
+		if err := store.DeleteVirtualKey(ctx, vkID, tx); err != nil {
+			return false, fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
+		}
+		deleted = true
+	}
+	return deleted, nil
+}
+
+// virtualKeysAdoptedByName returns the stored keys that file entries without an id take over, by the merge's
+// rule: such an entry adopts the first stored key with its name.
+func virtualKeysAdoptedByName(stored, file []configstoreTables.TableVirtualKey) map[string]bool {
+	adopted := map[string]bool{}
+	for _, vk := range file {
+		if vk.ID != "" {
+			continue
+		}
+		for _, s := range stored {
+			if s.Name == vk.Name {
+				adopted[s.ID] = true
+				break
+			}
+		}
+	}
+	return adopted
 }
 
 // resolveProtectedVirtualKeys asks the registered guard which of the virtual keys
