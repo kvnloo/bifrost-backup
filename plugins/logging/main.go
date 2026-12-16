@@ -175,6 +175,39 @@ func sanitizeErrorForLogging(err *schemas.BifrostError, contentLoggingEnabled, s
 	cloned := *err
 	cloned.ExtraFields.RawRequest = nil
 	cloned.ExtraFields.RawResponse = nil
+	// Provider and model names can point into the decoded request body, and the
+	// error's fields into the provider's error body: copy them, so the logged
+	// error keeps neither body alive.
+	extra := &cloned.ExtraFields
+	extra.Provider = schemas.ModelProvider(strings.Clone(string(extra.Provider)))
+	extra.OriginalModelRequested = strings.Clone(extra.OriginalModelRequested)
+	extra.ResolvedModelUsed = strings.Clone(extra.ResolvedModelUsed)
+	routing := &extra.RoutingInfo
+	routing.Provider = schemas.ModelProvider(strings.Clone(string(routing.Provider)))
+	routing.Model = strings.Clone(routing.Model)
+	routing.RequestedProvider = schemas.ModelProvider(strings.Clone(string(routing.RequestedProvider)))
+	routing.RequestedModel = strings.Clone(routing.RequestedModel)
+	if routing.PrimaryProvider != nil {
+		primary := schemas.ModelProvider(strings.Clone(string(*routing.PrimaryProvider)))
+		routing.PrimaryProvider = &primary
+	}
+	routing.PrimaryModel = ownedString(routing.PrimaryModel, nil)
+	routing.ServerSideFallbackModel = ownedString(routing.ServerSideFallbackModel, nil)
+	extra.BilledUsage = ownUsageStrings(extra.BilledUsage.DeepCopy())
+	// The error's own fields are decoded from the provider's error body.
+	cloned.Type, cloned.EventID = ownedString(err.Type, nil), ownedString(err.EventID, nil)
+	if e := cloned.Error; e != nil {
+		owned := *e
+		owned.Type, owned.Code, owned.EventID = ownedString(e.Type, nil), ownedString(e.Code, nil), ownedString(e.EventID, nil)
+		owned.Message = strings.Clone(e.Message)
+		switch param := e.Param.(type) {
+		case string:
+			owned.Param = strings.Clone(param)
+		case *string:
+			owned.Param = ownedString(param, nil)
+		}
+		cloned.Error = &owned
+	}
 	return &cloned
 }
 
@@ -467,7 +500,7 @@ func (p *LoggerPlugin) applyErrorBillingFromBilledUsage(ctx *schemas.BifrostCont
 		return
 	}
 	if entry.TokenUsageParsed == nil || billed.Estimation != nil {
-		entry.TokenUsageParsed = billed.DeepCopy()
+		entry.TokenUsageParsed = ownUsageStrings(billed.DeepCopy())
 		p.dropIgnoredProviderCost(entry)
 		entry.PromptTokens = billed.PromptTokens
 		entry.CompletionTokens = billed.CompletionTokens
@@ -2186,9 +2219,12 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 
 	provider, model, _ := req.GetRequestFields()
 
+	// The provider and model can point into the decoded request body: copy
+	// them, so a queued row (content logging off included) does not keep the
+	// body alive.
 	initialData := &InitialLogData{
-		Provider: string(provider),
-		Model:    model,
+		Provider: strings.Clone(string(provider)),
+		Model:    strings.Clone(model),
 		Object:   string(req.RequestType),
 	}
 	if req.RequestType == schemas.RealtimeRequest {
@@ -2419,8 +2455,8 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 				EvictedPartial: true,
 				InitialData: &InitialLogData{
 					Object:   string(requestType),
-					Provider: string(provider),
-					Model:    originalModelRequested,
+					Provider: strings.Clone(string(provider)),
+					Model:    strings.Clone(originalModelRequested),
 				},
 			}, true
 		}
@@ -2434,7 +2470,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			p.logger.Warn("no pending log data found for request %s, writing minimal error entry", requestID)
 			entry := &logstore.Log{
 				ID:        requestID,
-				Provider:  string(bifrostErr.ExtraFields.Provider),
+				Provider:  strings.Clone(string(bifrostErr.ExtraFields.Provider)),
 				Status:    logStatusForError(bifrostErr),
 				Object:    string(requestType),
 				Stream:    bifrost.IsStreamRequestType(requestType),
@@ -2609,8 +2645,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		// Model that actually served the turn when the provider swapped models inside
 		// one call. entry.Model still names what the caller asked for.
 		if ef.RoutingInfo.ServerSideFallbackModel != nil {
-			served := *ef.RoutingInfo.ServerSideFallbackModel
-			entry.ServerSideFallbackModel = &served
+			entry.ServerSideFallbackModel = ownedString(ef.RoutingInfo.ServerSideFallbackModel, nil)
 		}
 		if ef.CacheDebug != nil && ef.CacheDebug.CacheHit && ef.CacheDebug.CacheHitLatency != nil {
 			latency = *ef.CacheDebug.CacheHitLatency
@@ -2621,8 +2656,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 
 	if entry.ServerSideFallbackModel == nil && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
 		if served := bifrostErr.ExtraFields.BilledUsage.ServerSideFallbackModel; served != nil {
-			m := *served
-			entry.ServerSideFallbackModel = &m
+			entry.ServerSideFallbackModel = ownedString(served, nil)
 		}
 	}
 	applyOutputFieldsToEntry(entry, selectedKeyID, selectedKeyName, virtualKeyID, virtualKeyName, routingRuleID, routingRuleName, selectedPromptID, selectedPromptName, selectedPromptVersion, teamID, teamName, customerID, customerName, userID, userName, businessUnitID, businessUnitName, projectID, projectName, numberOfRetries, latency, upstreamLatency, overheadLatency, attemptTrail)
@@ -3960,8 +3994,8 @@ func (p *LoggerPlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 		ID:          mcpLogID,
 		RequestID:   requestID,
 		Timestamp:   createdTimestamp,
-		ToolName:    clampString(toolName, maxPersistedMCPToolNameLen),
-		ServerLabel: serverLabel,
+		ToolName:    strings.Clone(clampString(toolName, maxPersistedMCPToolNameLen)),
+		ServerLabel: strings.Clone(serverLabel),
 		Status:      "processing",
 		CreatedAt:   createdTimestamp,
 	}
@@ -4189,6 +4223,20 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 	return resp, bifrostErr, nil
 }
 
+// ownedParams returns a shallow copy of the parameters struct params points
+// to, or nil. A request's parameters can be a pointer into a larger decoded
+// struct (the HTTP handler embeds Responses parameters by value in its
+// request), and a row keeping that pointer would keep the whole struct and its
+// other decoded fields alive. One allocation of the struct, made only when a
+// row captures parameters.
+func ownedParams[T any](params *T) *T {
+	if params == nil {
+		return nil
+	}
+	owned := *params
+	return &owned
+}
+
 // captureRequestInput records a request's loggable input on data: the conversation (input history
 // or Responses input), params, tools and the per-kind inputs (embedding, speech, transcription,
 // OCR, image and video), trimming media past the large-payload request threshold. PreLLMHook runs
@@ -4206,7 +4254,7 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 		initialData.Params, initialData.Tools = textRequestParamsAndTools(req)
 	case schemas.RealtimeRequest:
 		if req.ResponsesRequest != nil {
-			initialData.Params = req.ResponsesRequest.Params
+			initialData.Params = ownedParams(req.ResponsesRequest.Params)
 			if req.ResponsesRequest.Params != nil {
 				var tools []schemas.ChatTool
 				for _, tool := range req.ResponsesRequest.Params.Tools {
@@ -4216,7 +4264,7 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 			}
 		}
 	case schemas.EmbeddingRequest:
-		initialData.Params = req.EmbeddingRequest.Params
+		initialData.Params = ownedParams(req.EmbeddingRequest.Params)
 		items := extractEmbeddingInput(req)
 		reqThreshold := largePayloadRequestThreshold(ctx)
 		if reqThreshold > 0 && embeddingMediaDataSize(items) > reqThreshold {
@@ -4224,17 +4272,17 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 		}
 		initialData.EmbeddingInput = items
 	case schemas.RerankRequest:
-		initialData.Params = req.RerankRequest.Params
+		initialData.Params = ownedParams(req.RerankRequest.Params)
 	case schemas.DecisionRequest:
 		initialData.Params = req.DecisionRequest.Questions
 	case schemas.OCRRequest:
-		initialData.Params = req.OCRRequest.Params
+		initialData.Params = ownedParams(req.OCRRequest.Params)
 		initialData.OCRInput = &req.OCRRequest.Document
 	case schemas.SpeechRequest, schemas.SpeechStreamRequest:
-		initialData.Params = req.SpeechRequest.Params
+		initialData.Params = ownedParams(req.SpeechRequest.Params)
 		initialData.SpeechInput = req.SpeechRequest.Input
 	case schemas.TranscriptionRequest, schemas.TranscriptionStreamRequest:
-		initialData.Params = req.TranscriptionRequest.Params
+		initialData.Params = ownedParams(req.TranscriptionRequest.Params)
 		input := req.TranscriptionRequest.Input
 		if input != nil {
 			reqThreshold := largePayloadRequestThreshold(ctx)
@@ -4249,10 +4297,10 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 			}
 		}
 	case schemas.ImageGenerationRequest, schemas.ImageGenerationStreamRequest:
-		initialData.Params = req.ImageGenerationRequest.Params
+		initialData.Params = ownedParams(req.ImageGenerationRequest.Params)
 		initialData.ImageGenerationInput = req.ImageGenerationRequest.Input
 	case schemas.ImageEditRequest, schemas.ImageEditStreamRequest:
-		params := req.ImageEditRequest.Params
+		params := ownedParams(req.ImageEditRequest.Params)
 		input := req.ImageEditRequest.Input
 		if input != nil {
 			reqThreshold := largePayloadRequestThreshold(ctx)
@@ -4283,7 +4331,7 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 			initialData.Params = params
 		}
 	case schemas.ImageVariationRequest:
-		initialData.Params = req.ImageVariationRequest.Params
+		initialData.Params = ownedParams(req.ImageVariationRequest.Params)
 		input := req.ImageVariationRequest.Input
 		if input != nil {
 			reqThreshold := largePayloadRequestThreshold(ctx)
@@ -4296,10 +4344,10 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 			}
 		}
 	case schemas.VideoGenerationRequest:
-		initialData.Params = req.VideoGenerationRequest.Params
+		initialData.Params = ownedParams(req.VideoGenerationRequest.Params)
 		initialData.VideoGenerationInput = req.VideoGenerationRequest.Input
 	case schemas.VideoEditRequest:
-		initialData.Params = req.VideoEditRequest.Params
+		initialData.Params = ownedParams(req.VideoEditRequest.Params)
 		input := req.VideoEditRequest.Input
 		if input != nil {
 			// An uploaded source video is the largest thing in the request by far, so drop the
