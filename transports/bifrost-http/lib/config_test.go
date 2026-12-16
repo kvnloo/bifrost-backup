@@ -17655,6 +17655,66 @@ func TestGovernanceSyncRetryDelayIsJittered(t *testing.T) {
 	}
 }
 
+// TestGovernanceSyncLockSet: in default mode the sync locks only the limits it writes and those its
+// changed owners hold, so running nodes' usage dumps don't wait on untouched rows. Under source of
+// truth it still locks everything, since it rewrites and prunes everything.
+func TestGovernanceSyncLockSet(t *testing.T) {
+	str := func(s string) *string { return &s }
+	pc := uint(7)
+	stored := &configstore.GovernanceConfig{
+		Budgets: []tables.TableBudget{
+			{ID: "b-team"}, {ID: "b-other-team"}, {ID: "b-cust"}, {ID: "b-pc"}, {ID: "b-tier"}, {ID: "b-standalone"},
+		},
+		RateLimits: []tables.TableRateLimit{{ID: "rl-team"}, {ID: "rl-other"}, {ID: "rl-key"}, {ID: "rl-pc"}, {ID: "rl-free"}},
+		Teams:      []tables.TableTeam{{ID: "t", RateLimitID: str("rl-team")}, {ID: "t-other", RateLimitID: str("rl-other")}},
+		Customers:  []tables.TableCustomer{{ID: "c"}},
+		// As the diff leaves it: a changed key's entry is the file's row, with no provider config ids.
+		VirtualKeys: []tables.TableVirtualKey{{ID: "k", RateLimitID: str("rl-key"),
+			ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai"}}}},
+		ModelConfigs: []tables.TableModelConfig{{ID: "tier", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: str("k")}},
+	}
+	stored.Budgets[0].TeamID = str("t")
+	stored.Budgets[1].TeamID = str("t-other")
+	stored.Budgets[2].CustomerID = str("c")
+	stored.Budgets[3].ProviderConfigID = &pc
+	stored.Budgets[4].ModelConfigID = str("tier")
+	file := &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-file-only"}}}
+
+	lockedIDs := func(sot bool, changed *configstore.GovernanceConfig) ([]string, []string) {
+		storedProviderConfigs := []tables.TableVirtualKeyProviderConfig{{ID: pc, VirtualKeyID: "k", RateLimitID: str("rl-pc")}}
+		return governanceLimitIDs(governanceSyncLockSet(sot, stored, file, changed, storedProviderConfigs)...)
+	}
+	cases := []struct {
+		name                string
+		changed             *configstore.GovernanceConfig
+		budgets, rateLimits []string
+	}{
+		{"nothing changed", &configstore.GovernanceConfig{}, nil, nil},
+		{"one rate limit", &configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{{ID: "rl-free"}}}, nil, []string{"rl-free"}},
+		{"one standalone budget", &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-standalone"}}}, []string{"b-standalone"}, nil},
+		// A changed team's stored budgets and rate limit, and the one it now links.
+		{"team", &configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: "t", RateLimitID: str("rl-free")}}}, []string{"b-team"}, []string{"rl-free", "rl-team"}},
+		{"customer", &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c"}}}, []string{"b-cust"}, nil},
+		// Padded ids lock the row the trimmed link touches.
+		{"padded model config links", &configstore.GovernanceConfig{ModelConfigs: []tables.TableModelConfig{{ID: "mc-new",
+			BudgetIDs: []string{" b-standalone "}, RateLimitID: str(" rl-free ")}}}, []string{"b-standalone"}, []string{"rl-free"}},
+		// A changed key's provider config and tier limits come along.
+		{"virtual key", &configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{{ID: "k"}}}, []string{"b-pc", "b-tier"}, []string{"rl-key", "rl-pc"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			budgets, rateLimits := lockedIDs(false, tc.changed)
+			assert.ElementsMatch(t, tc.budgets, budgets)
+			assert.ElementsMatch(t, tc.rateLimits, rateLimits)
+		})
+	}
+	t.Run("source of truth locks everything", func(t *testing.T) {
+		budgets, rateLimits := lockedIDs(true, &configstore.GovernanceConfig{})
+		assert.ElementsMatch(t, []string{"b-team", "b-other-team", "b-cust", "b-pc", "b-tier", "b-standalone", "b-file-only"}, budgets)
+		assert.ElementsMatch(t, []string{"rl-team", "rl-other", "rl-key", "rl-pc", "rl-free"}, rateLimits)
+	})
+}
+
 // TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts: budgets and rate limits declared
 // inline on a team, customer, virtual key or provider config are the file's, so the prune of
 // governance.budgets and governance.rate_limits keeps them. Pruned, a budget was deleted on one boot and
