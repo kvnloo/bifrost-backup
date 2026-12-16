@@ -145,6 +145,7 @@ type writeQueueEntry struct {
 	callback          func(entry *logstore.Log)
 	mcpCallback       func(entry *logstore.MCPToolLog)
 	charge            int         // bytes the entry keeps alive, computed once when it is admitted (chargeWriteQueueEntry)
+	reconcileOnly     bool        // an agent row a store call confirmed, handed to the drain for its reconciliation only
 	stripped          string      // names of the fields cleared at admission because they could not be sized; counted once it is queued
 	strippedCounted   bool        // the row is already counted as unsizable (countStripped)
 	capacityStripped  bool        // a parked row already stripped and counted for capacity (stripForCapacity)
@@ -820,6 +821,17 @@ func (p *LoggerPlugin) individualResult(ctx context.Context, err error, kind, id
 	return outcome
 }
 
+// correctionCallCapped reports whether a correction's failed call ran out its
+// cap while the batch was live: its own context expired (callErr, read before
+// its cancel), whatever error the driver returned for it, or the server's
+// statement_timeout ended it first.
+func correctionCallCapped(batchCtx context.Context, callErr, err error) bool {
+	if err == nil || batchCtx.Err() != nil {
+		return false
+	}
+	return errors.Is(callErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || logstore.IsPostgresStatementTimeoutError(err)
+}
+
 // processBatch writes a batch of log entries, chunked by the store, and
 // recovers from failures per writeWithRecovery. ctx bounds the store calls,
 // retries and splitting. It returns the entries that were not written because
@@ -838,6 +850,7 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	var agentLogs []*logstore.AgentLog
 	var endpointLogs []*logstore.RelayLog
 	var endpointLogUpdates []*relayLogUpdate
+	var reconcileOnly []*writeQueueEntry // agent rows already stored, handed back for their reconciliation
 	for _, entry := range batch {
 		switch {
 		case entry.log != nil:
@@ -850,6 +863,8 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 			logUpdates, updateEntries = append(logUpdates, entry.logUpdate), append(updateEntries, entry)
 		case entry.mcpLog != nil:
 			mcpRows, mcpEntries = append(mcpRows, entry.mcpLog), append(mcpEntries, entry)
+		case entry.agentLog != nil && entry.reconcileOnly:
+			reconcileOnly = append(reconcileOnly, entry)
 		case entry.agentLog != nil:
 			agentLogs, agentEntries = append(agentLogs, entry.agentLog), append(agentEntries, entry)
 		case entry.endpointLog != nil:
@@ -898,6 +913,7 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 		_, err := p.store.BatchCreateAgentLogsIfNotExists(ctx, chunk)
 		return err
 	}, p.insertAgentLogIndividually, agentDone.done)
+	agentDone.persisted = append(agentDone.persisted, reconcileOnly...)
 	endpointDone := &rowSettler[*logstore.RelayLog]{p: p, entries: endpointEntries, rows: endpointLogs, batch: batch, held: held}
 	writeWithRecovery(p, ctx, "relay log", endpointLogs, endpointEntries, func(ctx context.Context, chunk []*logstore.RelayLog) error {
 		_, err := p.store.BatchCreateRelayLogsIfNotExists(ctx, chunk)
@@ -939,40 +955,62 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	}, p.updateEndpointLogIndividually, endpointUpdateDone.done)
 	clear(endpointLogUpdates)
 	forgetSettled(batch, endpointUpdateEntries)
+	capped := false // a correction's call in this batch ran out writeStoreCallLimit
 	for i, entry := range batch {
 		if entry == nil || entry.realtimeInput == nil {
 			continue
 		}
-		// The correction goes through writer recovery like a row: a transient
-		// failure is retried paced under the call cap until the entry ages out,
-		// and a cancelled batch hands it to the drain.
-		var err error
-		if p.draining.Load() {
-			err = p.retryTransientBatch(ctx, 1, "realtime transcript", func() error {
-				callCtx, cancel := context.WithTimeout(ctx, writeStoreCallLimit)
-				defer cancel()
-				return p.writeRealtimeInputUpdate(callCtx, entry.realtimeInput)
-			})
-		} else {
-			_, _, err = pacedWrite(p, ctx, "realtime transcript", batch[i:i+1], batch[i:i+1], func(ctx context.Context, rows []*writeQueueEntry) error {
-				return p.writeRealtimeInputUpdate(ctx, rows[0].realtimeInput)
-			})
-			if entry.settled.Load() {
-				continue // aged out: settled and counted by dropAged
-			}
+		// A correction is best effort and must not hold the writer: one
+		// attempt per batch under the call cap, after an age check, and sent
+		// to the back of the queue (the drain's own list while it runs)
+		// between attempts, at most realtimeRequeueAttempts in all. Once one
+		// call of the batch ran out its cap, the others are sent back without
+		// a call, so a store that does not answer holds the writer for one
+		// capped call per batch. Its failures leave the writer-wide backoff
+		// alone; a cancelled batch hands it to the drain.
+		if kept, _ := dropAged(p, batch[i:i+1], batch[i:i+1], p.writerNow()); len(kept) == 0 {
+			continue // aged out: settled and counted by dropAged
 		}
+		if ctx.Err() != nil {
+			held[entry] = struct{}{} // the batch ended: the drain takes it, whatever the queue holds
+			continue
+		}
+		if capped {
+			if queued, owned := p.requeue(ctx, entry); queued {
+				batch[i] = nil
+			} else if owned {
+				held[entry] = struct{}{} // refused after the batch ended: the drain takes it
+			}
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(ctx, writeStoreCallLimit)
+		err := p.writeRealtimeInputUpdate(callCtx, entry.realtimeInput)
+		callErr := callCtx.Err() // before cancel: whether the cap itself ended the call
+		cancel()
+		capped = correctionCallCapped(ctx, callErr, err)
 		if err != nil && ctx.Err() != nil {
-			held[entry] = struct{}{}
+			// The call shutdown cut short was an attempt: the drain gets the
+			// correction only while it has attempts left.
+			if entry.realtimeInput.attempts++; entry.realtimeInput.attempts < realtimeRequeueAttempts {
+				held[entry] = struct{}{}
+				continue
+			}
+			p.logger.Warn("failed to update realtime transcript for log %s: its last attempt was cut short by shutdown: %v", entry.realtimeInput.connectionID, err)
+			p.countDrop()
+			p.settle(entry)
 			continue
 		}
 		if err != nil {
 			// Trace injection may enqueue the original turn after its transcript.
-			// Reuse the bounded queue and normal write retry budget, with no waiter:
-			// the requeued entry keeps its charge (requeue).
+			// The requeued entry keeps its charge (requeue), with no waiter.
 			entry.realtimeInput.attempts++
-			if errors.Is(err, logstore.ErrNotFound) && entry.realtimeInput.attempts < realtimeRequeueAttempts {
-				if p.requeue(entry) {
+			retry := errors.Is(err, logstore.ErrNotFound) || errors.Is(err, context.DeadlineExceeded) || errors.Is(callErr, context.DeadlineExceeded) ||
+				(logstore.IsTransientWriteError(err) && !logstore.IsPostgresStatementTimeoutError(err))
+			if retry && entry.realtimeInput.attempts < realtimeRequeueAttempts {
+				if queued, owned := p.requeue(ctx, entry); queued {
 					batch[i] = nil // the queue owns it now: a panic later in this batch must not settle it
+				} else if owned {
+					held[entry] = struct{}{} // refused after the batch ended: the drain takes it
 				}
 				continue
 			}
@@ -983,29 +1021,39 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	}
 
 	// Reconciliation reads the agent rows back, so it runs for the rows a store
-	// call confirmed, also when others were handed back: the drain writes and
-	// reconciles those. The call is capped at writeStoreCallLimit; when ctx
-	// ended, the confirmed rows are reconciled under a detached context with
-	// the same bound, since nothing else will.
-	if len(agentDone.persisted) > 0 {
+	// call confirmed, also when others were handed back, capped at
+	// writeStoreCallLimit. When ctx ended, before the call or during it, the
+	// confirmed rows go to the drain as reconciliation work only
+	// (reconcileOnly): they are not inserted again, not aged out and not
+	// counted as lost, and keep their charge until that work ends, under the
+	// one shutdown deadline.
+	reconciled := false
+	if len(agentDone.persisted) > 0 && ctx.Err() == nil {
 		persisted := make([]*logstore.AgentLog, len(agentDone.persisted))
 		for i, entry := range agentDone.persisted {
 			persisted[i] = entry.agentLog
 		}
 		reconcileCtx, cancel := context.WithTimeout(ctx, writeStoreCallLimit)
-		if ctx.Err() != nil {
-			cancel()
-			reconcileCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), min(writeStoreCallLimit, cleanupDrainTimeout))
-		}
-		defer cancel()
-		if err := p.store.ReconcileAgentCorrelation(reconcileCtx, persisted); err != nil {
+		err := p.store.ReconcileAgentCorrelation(reconcileCtx, persisted)
+		cancel()
+		reconciled = err == nil
+		if err != nil && ctx.Err() == nil {
 			p.logger.Warn("Agent correlation reconciliation failed for %d logs: %v", len(persisted), err)
 		}
+	}
+	// Handed back only when the call was skipped or cut short: a reconciliation
+	// that completed is not run again by the drain.
+	if len(agentDone.persisted) > 0 && ctx.Err() != nil && !reconciled {
+		for _, entry := range agentDone.persisted {
+			entry.reconcileOnly = true
+			held[entry] = struct{}{}
+		}
+		agentDone.persisted = nil
 	}
 
 	// Hand back the entries not written because ctx ended, in batch order;
 	// persisted parts of an entry are re-inserted as no-ops by conflict-safe
-	// insertion.
+	// insertion, and stored agent rows are only reconciled.
 	if len(held) == 0 {
 		return nil
 	}

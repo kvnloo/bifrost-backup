@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3927,6 +3928,226 @@ func heldRow(p *LoggerPlugin, row *logstore.Log) *writeQueueEntry {
 	return entry
 }
 
+// TestRequeueRefusedAfterTheBatchEndedKeepsTheEntry: a correction the full
+// queue refuses once its batch's context has ended stays owned by the caller
+// for the drain, neither settled nor counted; while the batch is live the
+// refusal drops it as before.
+func TestRequeueRefusedAfterTheBatchEndedKeepsTheEntry(t *testing.T) {
+	for _, ended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batch ended %v", ended), func(t *testing.T) {
+			p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+			p.writeQueue <- &writeQueueEntry{log: makeTestLog("requeue-filler")}
+			entry := &writeQueueEntry{realtimeInput: &realtimeInputUpdate{connectionID: "requeue-refused"}, charge: 100}
+			p.reserve(100)
+			ctx, cancel := context.WithCancel(context.Background())
+			if ended {
+				cancel()
+			}
+			defer cancel()
+			queued, owned := p.requeue(ctx, entry)
+			if queued {
+				t.Fatal("a full queue must refuse the entry")
+			}
+			if owned != ended || entry.settled.Load() == ended {
+				t.Fatalf("owned %v, settled %v; want the entry kept only when the batch ended", owned, entry.settled.Load())
+			}
+			if want := map[bool]int64{false: 1, true: 0}[ended]; p.droppedRequests.Load() != want {
+				t.Fatalf("dropped_requests = %d, want %d", p.droppedRequests.Load(), want)
+			}
+		})
+	}
+}
+
+// correctionLookupStore runs lookup for every correction lookup and counts them.
+type correctionLookupStore struct {
+	logstore.LogStore
+	lookups atomic.Int32
+	lookup  func(ctx context.Context) error
+}
+
+// SearchLogs counts the lookup and returns lookup's error.
+func (s *correctionLookupStore) SearchLogs(ctx context.Context, _ logstore.SearchFilters, _ logstore.PaginationOptions) (*logstore.SearchResult, error) {
+	s.lookups.Add(1)
+	return nil, s.lookup(ctx)
+}
+
+// testCorrection returns a correction entry with attempts already made.
+func testCorrection(id string, attempts int) *writeQueueEntry {
+	return &writeQueueEntry{realtimeInput: &realtimeInputUpdate{sessionStartedAt: time.Now().Add(-time.Minute), connectionID: id, itemID: "item-1", transcript: "words", attempts: attempts}}
+}
+
+// TestCorrectionStatementTimeoutCapsTheBatch: a correction lookup the server
+// cancels for its statement_timeout counts as a call that ran out its cap, so
+// the batch's other corrections go back to the queue without a call.
+func TestCorrectionStatementTimeoutCapsTheBatch(t *testing.T) {
+	store := &correctionLookupStore{LogStore: newTestStore(t), lookup: func(context.Context) error {
+		return fmt.Errorf("search: %w", sqlStateErr("57014"))
+	}}
+	p := limitedPlugin(t, store, 256<<20, 8)
+	first, second, third := testCorrection("rt-timeout-1", 0), testCorrection("rt-timeout-2", 0), testCorrection("rt-timeout-3", 0)
+	p.processBatch(context.Background(), []*writeQueueEntry{first, second, third})
+	if got := store.lookups.Load(); got != 1 {
+		t.Fatalf("%d lookups, want 1: after a statement timeout the other corrections are sent back without a call", got)
+	}
+	if got := len(p.writeQueue); got != 2 {
+		t.Fatalf("%d corrections requeued, want the 2 not attempted", got)
+	}
+	// The two sent back without a call keep their attempts; only the one that
+	// made the call spent one.
+	for _, want := range []*writeQueueEntry{second, third} {
+		if got := <-p.writeQueue; got != want || got.realtimeInput.attempts != 0 {
+			t.Fatalf("requeued %s with %d attempts, want %s with 0", got.realtimeInput.connectionID, got.realtimeInput.attempts, want.realtimeInput.connectionID)
+		}
+	}
+	if first.realtimeInput.attempts != 1 {
+		t.Fatalf("the correction that made the call has %d attempts, want 1", first.realtimeInput.attempts)
+	}
+}
+
+// TestInterruptedCorrectionCallCountsAsAnAttempt: a lookup that shutdown cuts
+// short is an attempt. A correction with attempts left goes to the drain with
+// that attempt counted; one whose interrupted call was its last is dropped
+// and counted once, so no correction makes more than realtimeRequeueAttempts
+// calls across the writer and the drain.
+func TestInterruptedCorrectionCallCountsAsAnAttempt(t *testing.T) {
+	for _, before := range []int{0, realtimeRequeueAttempts - 1} {
+		t.Run(fmt.Sprintf("attempts before %d", before), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store := &correctionLookupStore{LogStore: newTestStore(t), lookup: func(context.Context) error {
+				cancel() // shutdown ends the batch during the call
+				return context.Canceled
+			}}
+			p := limitedPlugin(t, store, 256<<20, 8)
+			logger := &warnRecordingLogger{}
+			p.logger = logger
+			entry := testCorrection("rt-interrupted", before)
+			left := p.processBatch(ctx, []*writeQueueEntry{entry})
+			warned := false
+			for _, line := range logger.lines {
+				warned = warned || strings.Contains(line, "rt-interrupted")
+			}
+			if got := entry.realtimeInput.attempts; got != before+1 {
+				t.Fatalf("attempts = %d, want %d: the interrupted call counts", got, before+1)
+			}
+			last := before+1 >= realtimeRequeueAttempts
+			if handed := len(left) == 1 && left[0] == entry; handed == last {
+				t.Fatalf("handed to the drain %v, want %v", handed, !last)
+			}
+			if want := map[bool]int64{false: 0, true: 1}[last]; p.droppedRequests.Load() != want || entry.settled.Load() != last {
+				t.Fatalf("dropped %d, settled %v; want %d, %v", p.droppedRequests.Load(), entry.settled.Load(), want, last)
+			}
+			if warned != last {
+				t.Fatalf("warned %v, want a warning only when the interrupted call was the last attempt", warned)
+			}
+		})
+	}
+}
+
+// reconcileCountingStore counts agent reconciliations; the first one cancels
+// the batch's context and then succeeds.
+type reconcileCountingStore struct {
+	logstore.LogStore
+	calls  atomic.Int32
+	cancel func()
+}
+
+// ReconcileAgentCorrelation counts the call, cancels once and succeeds.
+func (s *reconcileCountingStore) ReconcileAgentCorrelation(context.Context, []*logstore.AgentLog) error {
+	s.calls.Add(1)
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	return nil
+}
+
+// TestCompletedReconciliationIsNotRunAgainByTheDrain: a reconciliation that
+// completed is not handed to the drain even when shutdown ended the batch
+// just as it returned, so it runs once across the handoff and the drain.
+func TestCompletedReconciliationIsNotRunAgainByTheDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &reconcileCountingStore{LogStore: newTestStore(t), cancel: cancel}
+	p := limitedPlugin(t, store, 256<<20, 4)
+	left := p.processBatch(ctx, []*writeQueueEntry{{agentLog: makeTestAgentLog("reconciled-once")}})
+	if len(left) != 0 {
+		t.Fatalf("handed %d entries to the drain, want none: the reconciliation completed", len(left))
+	}
+	p.recoveredBatch = left
+	p.drainPending()
+	if got := store.calls.Load(); got != 1 {
+		t.Fatalf("%d reconciliations, want exactly one", got)
+	}
+}
+
+// TestCorrectionCallCappedByItsOwnDeadline: a correction call whose capped
+// context expired counts as capped whatever error the driver returned for it,
+// a transport error included, and only while the batch is live.
+func TestCorrectionCallCappedByItsOwnDeadline(t *testing.T) {
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	driverErr := errors.New("read tcp 10.0.0.1:5432: connection reset by peer")
+	if !correctionCallCapped(context.Background(), expired.Err(), driverErr) {
+		t.Fatal("a call whose capped context expired must count as capped, whatever error the driver returned")
+	}
+	if correctionCallCapped(context.Background(), nil, driverErr) {
+		t.Fatal("a driver error before the cap is not a capped call")
+	}
+	ended, end := context.WithCancel(context.Background())
+	end()
+	if correctionCallCapped(ended, expired.Err(), driverErr) {
+		t.Fatal("a call of a batch that ended is handed to the drain, not capped")
+	}
+	if !correctionCallCapped(context.Background(), nil, fmt.Errorf("search: %w", sqlStateErr("57014"))) {
+		t.Fatal("a statement timeout caps the batch")
+	}
+}
+
+// warnRecordingLogger records every warning.
+type warnRecordingLogger struct {
+	testLogger
+	mu    sync.Mutex
+	lines []string
+}
+
+// Warn records the formatted warning.
+func (l *warnRecordingLogger) Warn(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+// TestDrainDeadlineWarningSeparatesAbandonedReconciliations: when the drain's
+// deadline passes, its warning counts the unwritten entries as lost writes and
+// names the abandoned reconciliations of stored agent rows apart.
+func TestDrainDeadlineWarningSeparatesAbandonedReconciliations(t *testing.T) {
+	logger := &warnRecordingLogger{}
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+	p.logger = logger
+	p.recoveredBatch = []*writeQueueEntry{
+		{agentLog: makeTestAgentLog("stored-agent"), reconcileOnly: true, charge: 100},
+		{log: makeTestLog("unwritten-row"), charge: 200},
+	}
+	p.reserve(300)
+	p.shutdownDeadline = time.Now().Add(-time.Second)
+	p.drainPending()
+	if got := p.chargedBytes.Load(); got != 0 {
+		t.Fatalf("charged %d after the drain's deadline, want both entries released", got)
+	}
+	want := "dropped 1 unwritten log entries and abandoned the reconciliation of 1 stored agent rows"
+	found := false
+	for _, line := range logger.lines {
+		found = found || strings.Contains(line, want)
+	}
+	if !found {
+		t.Fatalf("warnings %q, want one saying %q", logger.lines, want)
+	}
+	if got := p.droppedRequests.Load(); got != 1 {
+		t.Fatalf("dropped_requests = %d, want 1", got)
+	}
+}
+
 // panickingMCPInsertStore writes LLM rows and panics on any MCP insert.
 type panickingMCPInsertStore struct{ logstore.LogStore }
 
@@ -4227,19 +4448,40 @@ func (s *agentInterruptStore) ReconcileAgentCorrelation(ctx context.Context, log
 }
 
 // TestConfirmedAgentRowsAreReconciledWhenOthersAreHandedBack: agent rows
-// written in a batch whose other agent rows go to the drain are reconciled.
+// written in a batch that ends with the writer's context go to the drain with
+// the rows it interrupted, and the drain reconciles them under its own
+// deadline; nothing reconciles under the ended context.
 func TestConfirmedAgentRowsAreReconciledWhenOthersAreHandedBack(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	store := &agentInterruptStore{LogStore: newTestStore(t), cancel: cancel, cancelID: "agent-b"}
 	p := limitedPlugin(t, store, 256<<20, 4)
 	now := time.Now()
-	a := &writeQueueEntry{agentLog: &logstore.AgentLog{ID: "agent-a", Timestamp: now}}
-	b := &writeQueueEntry{agentLog: &logstore.AgentLog{ID: "agent-b", Timestamp: now}}
-	if left := p.processBatch(ctx, []*writeQueueEntry{a, b}); len(left) != 1 || left[0] != b {
-		t.Fatalf("handed back %d entries, want the interrupted row", len(left))
+	a := &writeQueueEntry{agentLog: &logstore.AgentLog{ID: "agent-a", Timestamp: now}, charge: 100}
+	b := &writeQueueEntry{agentLog: &logstore.AgentLog{ID: "agent-b", Timestamp: now}, charge: 200}
+	p.reserve(300)
+	left := p.processBatch(ctx, []*writeQueueEntry{a, b})
+	if len(left) != 2 || left[0] != a || left[1] != b {
+		t.Fatalf("handed back %d entries, want the confirmed and the interrupted row", len(left))
 	}
-	if got := strings.Join(store.reconciled, ","); got != "agent-a" {
-		t.Fatalf("reconciled %q, want the confirmed row", got)
+	if got := p.chargedBytes.Load(); got != 300 {
+		t.Fatalf("charged %d at the handoff, want both rows' 300: neither has finished", got)
+	}
+	if len(store.reconciled) != 0 {
+		t.Fatalf("reconciled %v under the ended context", store.reconciled)
+	}
+	p.recoveredBatch = left
+	p.drainPending()
+	sort.Strings(store.reconciled)
+	if got := strings.Join(store.reconciled, ","); got != "agent-a,agent-b" {
+		t.Fatalf("reconciled %q in the drain, want both rows", got)
+	}
+	for _, id := range []string{"agent-a", "agent-b"} {
+		if _, err := store.FindAgentLog(context.Background(), id); err != nil {
+			t.Fatalf("agent row %s is not stored after the drain: %v", id, err)
+		}
+	}
+	if p.chargedBytes.Load() != 0 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("charged %d, dropped %d after the drain", p.chargedBytes.Load(), p.droppedRequests.Load())
 	}
 }
 
@@ -5502,14 +5744,12 @@ func TestChargeReturnsToZero(t *testing.T) {
 		}
 	})
 	t.Run("drain expired", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
 		p := limitedPlugin(t, newTestStore(t), 256<<20, 16)
-		p.ctx = ctx
 		for i := 0; i < 3; i++ {
 			row, _ := rowCharging(t, fmt.Sprintf("zero-drain-%d", i), 32<<10)
 			p.enqueueLogEntry(row, nil)
 		}
-		cancel()
+		p.shutdownDeadline = time.Now().Add(-time.Second) // the drain's deadline has already passed
 		p.drainPending()
 		if got := p.writerCounters().ChargedBytes; got != 0 || p.droppedRequests.Load() != 3 {
 			t.Fatalf("charged bytes %d, dropped %d; want 0 and 3", got, p.droppedRequests.Load())
@@ -6275,9 +6515,10 @@ func (s *flakySearchStore) SearchLogs(ctx context.Context, filters logstore.Sear
 }
 
 // TestRealtimeCorrectionGoesThroughWriterRecovery: a transcript correction
-// whose store call fails transiently is retried paced under the call cap and
-// applied once the store is back, and one whose batch is cancelled is handed
-// back to the drain instead of being dropped.
+// whose store call fails transiently is sent to the back of the queue, under
+// the call cap and without the writer waiting, and applied on a later attempt
+// once the store is back; one whose batch is cancelled is handed back to the
+// drain instead of being dropped.
 func TestRealtimeCorrectionGoesThroughWriterRecovery(t *testing.T) {
 	store := &flakySearchStore{LogStore: newTestStore(t), fails: 2}
 	p, clock := pacedPlugin(t, store)
@@ -6286,17 +6527,18 @@ func TestRealtimeCorrectionGoesThroughWriterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.EnqueueRealtimeTranscript("connection-flaky", time.Now().Add(-time.Hour), "first", "late words", "")
-	if left := p.processBatch(context.Background(), []*writeQueueEntry{<-p.writeQueue}); len(left) != 0 {
-		t.Fatalf("handed back %d entries", len(left))
+	for len(p.writeQueue) > 0 {
+		if left := p.processBatch(context.Background(), []*writeQueueEntry{<-p.writeQueue}); len(left) != 0 {
+			t.Fatalf("handed back %d entries", len(left))
+		}
 	}
 	got, err := store.LogStore.FindByID(context.Background(), turn.ID)
 	if err != nil || !strings.Contains(got.InputHistory, "late words") {
 		t.Fatalf("correction not applied after transient failures (err %v)", err)
 	}
-	if p.droppedRequests.Load() != 0 || store.noDL != 0 || len(clock.pauses()) != 2 {
-		t.Fatalf("dropped %d, %d searches without a deadline, %d pauses; want 0, 0 and one pause after each of the 2 failures", p.droppedRequests.Load(), store.noDL, len(clock.pauses()))
+	if p.droppedRequests.Load() != 0 || store.noDL != 0 || len(clock.pauses()) != 0 {
+		t.Fatalf("dropped %d, %d searches without a deadline, %d pauses; want 0, 0 and no waits", p.droppedRequests.Load(), store.noDL, len(clock.pauses()))
 	}
-	requireBackoffSteps(t, clock.pauses())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	p.EnqueueRealtimeTranscript("connection-flaky", time.Now().Add(-time.Hour), "second", "more words", "")
@@ -8093,4 +8335,451 @@ func TestLastResortRoundsArePacedAndBoundedInTheDrain(t *testing.T) {
 			t.Fatalf("dropped %d, want 1", got)
 		}
 	})
+}
+
+// failingLookupStore fails every realtime correction lookup with a transient
+// error and counts them; inserts are healthy.
+type failingLookupStore struct {
+	logstore.LogStore
+	lookups int
+}
+
+// SearchLogs fails the lookups of realtime corrections.
+func (s *failingLookupStore) SearchLogs(ctx context.Context, f logstore.SearchFilters, pg logstore.PaginationOptions) (*logstore.SearchResult, error) {
+	if f.RealtimeInputItemID != "" {
+		s.lookups++
+		return nil, fmt.Errorf("search: %w", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT})
+	}
+	return s.LogStore.SearchLogs(ctx, f, pg)
+}
+
+// TestFailingCorrectionDoesNotHoldTheWriter: a transcript correction whose
+// lookup keeps failing gets realtimeRequeueAttempts attempts, one per batch,
+// going to the back of the queue between them; the writer never waits on it,
+// its failures leave the writer-wide backoff alone, and the rows queued
+// behind it are written.
+func TestFailingCorrectionDoesNotHoldTheWriter(t *testing.T) {
+	store := &failingLookupStore{LogStore: newTestStore(t)}
+	p, clock := pacedPlugin(t, store)
+	p.EnqueueRealtimeTranscript("failing-lookup", clock.Now(), "item", "hello", "{}")
+	for round := 0; round <= realtimeRequeueAttempts; round++ {
+		id := fmt.Sprintf("behind-correction-%d", round)
+		p.enqueueLogEntry(makeTestLog(id), nil)
+		drainAndWrite(p)
+		if _, err := store.FindByID(context.Background(), id); err != nil {
+			t.Fatalf("round %d: the row behind the correction was not written: %v", round, err)
+		}
+		if want := min(round+1, realtimeRequeueAttempts); store.lookups != want {
+			t.Fatalf("round %d: %d lookups, want one per batch (%d)", round, store.lookups, want)
+		}
+		if pending := round+1 < realtimeRequeueAttempts; (len(p.writeQueue) == 1) != pending {
+			t.Fatalf("round %d: %d entries queued, want the correction queued only until its last attempt", round, len(p.writeQueue))
+		}
+	}
+	if pauses := clock.pauses(); len(pauses) != 0 {
+		t.Fatalf("the writer waited %v on the correction", pauses)
+	}
+	if p.pacer.step != 0 {
+		t.Fatalf("the correction moved the writer-wide backoff to %s", p.pacer.step)
+	}
+	if store.lookups != realtimeRequeueAttempts {
+		t.Fatalf("%d lookups, want %d attempts", store.lookups, realtimeRequeueAttempts)
+	}
+	if got := p.droppedRequests.Load(); got != 1 {
+		t.Fatalf("dropped %d, want the correction once", got)
+	}
+	if got := p.chargedBytes.Load(); got != 0 {
+		t.Fatalf("charged %d, want 0", got)
+	}
+}
+
+// TestDrainChecksTheAgeOfACorrection: in the drain, an expired correction is
+// dropped by age without a lookup.
+func TestDrainChecksTheAgeOfACorrection(t *testing.T) {
+	store := &failingLookupStore{LogStore: newTestStore(t)}
+	p, clock := pacedPlugin(t, store)
+	p.EnqueueRealtimeTranscript("expired-lookup", clock.Now(), "item", "hello", "{}")
+	clock.advance(writeRowRetention + time.Minute)
+	p.draining.Store(true)
+	drainAndWrite(p)
+	if store.lookups != 0 {
+		t.Fatalf("the expired correction made %d lookups", store.lookups)
+	}
+	if got := p.writerCounters().DroppedByAge; got != 1 {
+		t.Fatalf("dropped_by_age = %d, want 1", got)
+	}
+}
+
+// shutdownAgentStore holds the first relay insert until its context ends,
+// and reconciles agent rows slowly, honoring its context and failing under
+// one that already ended; it records the reconciled rows and the deadline of
+// every later relay insert and reconciliation.
+type shutdownAgentStore struct {
+	logstore.LogStore
+	plugin       *LoggerPlugin
+	relayEntered chan struct{}
+	once         sync.Once
+	mu           sync.Mutex
+	atHandoff    time.Time // the plugin's shutdown deadline when the writer's call ended
+	reconciled   []string
+	deadlines    []time.Time
+}
+
+// BatchCreateRelayLogsIfNotExists holds the first call until ctx ends and
+// records the shutdown deadline set by then.
+func (s *shutdownAgentStore) BatchCreateRelayLogsIfNotExists(ctx context.Context, logs []*logstore.RelayLog) ([]string, error) {
+	first := false
+	s.once.Do(func() { first = true })
+	if first {
+		close(s.relayEntered)
+		<-ctx.Done()
+		s.mu.Lock()
+		s.atHandoff = s.plugin.shutdownDeadline
+		s.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	deadline, _ := ctx.Deadline()
+	s.mu.Lock()
+	s.deadlines = append(s.deadlines, deadline)
+	s.mu.Unlock()
+	return s.LogStore.BatchCreateRelayLogsIfNotExists(ctx, logs)
+}
+
+// ReconcileAgentCorrelation takes a second unless ctx ends first.
+func (s *shutdownAgentStore) ReconcileAgentCorrelation(ctx context.Context, logs []*logstore.AgentLog) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-time.After(time.Second):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	deadline, _ := ctx.Deadline()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, l := range logs {
+		s.reconciled = append(s.reconciled, l.ID)
+	}
+	s.deadlines = append(s.deadlines, deadline)
+	return nil
+}
+
+// TestShutdownReconcilesAgentRowsWithinOneDeadline: agent rows confirmed in a
+// batch the shutdown interrupts are reconciled by the drain, under the one
+// deadline Cleanup sets for the handoff and the drain, not under a fresh
+// timeout of their own.
+func TestShutdownReconcilesAgentRowsWithinOneDeadline(t *testing.T) {
+	store := &shutdownAgentStore{LogStore: newTestStore(t), relayEntered: make(chan struct{})}
+	p := limitedPlugin(t, store, 256<<20, 8)
+	store.plugin = p
+	// Both rows go in one batch, closed by its size; the timer never fires.
+	p.writerConfig.MaxBatchSize = 2
+	p.writerConfig.BatchInterval = "1h"
+	p.done = make(chan struct{})
+	p.enqueueAgentLogEntry(&logstore.AgentLog{ID: "shutdown-agent", Timestamp: time.Now()})
+	p.enqueueEndpointLogEntry(&logstore.RelayLog{ID: "shutdown-relay", Timestamp: time.Now()})
+	runBatchWriter(p)
+	t.Cleanup(func() { _ = p.Cleanup() })
+	waitForSignal(t, store.relayEntered, "the writer's relay insert")
+	started := time.Now()
+	_ = p.Cleanup()
+	if elapsed := time.Since(started); elapsed > cleanupDrainTimeout {
+		t.Fatalf("Cleanup took %s, more than its %s deadline", elapsed, cleanupDrainTimeout)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if got := strings.Join(store.reconciled, ","); got != "shutdown-agent" {
+		t.Fatalf("reconciled %q, want the confirmed agent row", got)
+	}
+	limit := started.Add(cleanupDrainTimeout + 500*time.Millisecond)
+	if store.atHandoff.IsZero() || store.atHandoff.After(limit) {
+		t.Fatalf("shutdown deadline %s when the writer's call ended, want one set before the handoff", store.atHandoff.Format(time.StampMilli))
+	}
+	if len(store.deadlines) == 0 {
+		t.Fatal("the drain made no store call")
+	}
+	for _, deadline := range store.deadlines {
+		if !deadline.Equal(store.atHandoff) {
+			t.Fatalf("a drain call ran until %s, want the deadline set before the handoff %s", deadline.Format(time.StampMilli), store.atHandoff.Format(time.StampMilli))
+		}
+	}
+	if p.droppedRequests.Load() != 0 {
+		t.Fatalf("dropped %d", p.droppedRequests.Load())
+	}
+}
+
+// reconcileOnlyStore counts agent inserts per row, cancels the batch on
+// cancelID's insert, and blocks the first reconciliation until its context
+// ends when blockFirstReconcile is set (signalling reconcileEntered).
+type reconcileOnlyStore struct {
+	logstore.LogStore
+	cancel              context.CancelFunc
+	cancelID            string
+	blockFirstReconcile bool
+	reconcileEntered    chan struct{}
+	mu                  sync.Mutex
+	inserts             map[string]int
+	reconcileCalls      int
+	reconciled          []string
+	deadlines           []time.Time
+}
+
+// BatchCreateAgentLogsIfNotExists counts the rows, cancels on cancelID and
+// writes the rest one call per row.
+func (s *reconcileOnlyStore) BatchCreateAgentLogsIfNotExists(ctx context.Context, logs []*logstore.AgentLog) ([]string, error) {
+	if len(logs) > 1 {
+		return nil, errors.New("row rejected")
+	}
+	s.mu.Lock()
+	s.inserts[logs[0].ID]++
+	s.mu.Unlock()
+	if logs[0].ID == s.cancelID && s.cancel != nil {
+		s.cancel()
+		return nil, ctx.Err()
+	}
+	return s.LogStore.BatchCreateAgentLogsIfNotExists(ctx, logs)
+}
+
+// ReconcileAgentCorrelation records the rows and the call's deadline; the
+// first call blocks until ctx ends when blockFirstReconcile is set.
+func (s *reconcileOnlyStore) ReconcileAgentCorrelation(ctx context.Context, logs []*logstore.AgentLog) error {
+	s.mu.Lock()
+	s.reconcileCalls++
+	first := s.reconcileCalls == 1
+	s.mu.Unlock()
+	if first && s.blockFirstReconcile {
+		close(s.reconcileEntered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, l := range logs {
+		s.reconciled = append(s.reconciled, l.ID)
+	}
+	s.deadlines = append(s.deadlines, deadline)
+	return nil
+}
+
+// TestConfirmedAgentRowsGoToTheDrainForReconciliationOnly: an agent row a
+// store call confirmed in a batch that shutdown ends, before or during its
+// reconciliation, is handed to the drain as reconciliation work only: it is
+// not inserted again, not dropped by age, not counted as lost, and its charge
+// is held until the reconciliation ends.
+func TestConfirmedAgentRowsGoToTheDrainForReconciliationOnly(t *testing.T) {
+	t.Run("ended before reconciliation, retention past", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		store := &reconcileOnlyStore{LogStore: newTestStore(t), cancel: cancel, cancelID: "agent-b", inserts: map[string]int{}}
+		p, clock := pacedPlugin(t, store)
+		p.enqueueAgentLogEntry(&logstore.AgentLog{ID: "agent-a", Timestamp: time.Now()})
+		p.enqueueAgentLogEntry(&logstore.AgentLog{ID: "agent-b", Timestamp: time.Now()})
+		left := p.processBatch(ctx, p.takeQueued(nil))
+		if len(left) != 2 || p.chargedBytes.Load() == 0 {
+			t.Fatalf("handed back %d entries holding %d charged bytes, want both rows still charged", len(left), p.chargedBytes.Load())
+		}
+		clock.advance(writeRowRetention + time.Minute)
+		store.cancel = nil
+		p.recoveredBatch = left
+		p.drainPending()
+		if store.inserts["agent-a"] != 1 {
+			t.Errorf("the confirmed row was inserted %d times, want once", store.inserts["agent-a"])
+		}
+		if got := strings.Join(store.reconciled, ","); got != "agent-a" {
+			t.Errorf("reconciled %q, want the confirmed row", got)
+		}
+		if c := p.writerCounters(); c.DroppedByAge != 1 || p.droppedRequests.Load() != 1 || p.chargedBytes.Load() != 0 {
+			t.Errorf("dropped_by_age %d, dropped %d, charged %d; want only the unwritten row lost", c.DroppedByAge, p.droppedRequests.Load(), p.chargedBytes.Load())
+		}
+	})
+	t.Run("ended during reconciliation, through Cleanup", func(t *testing.T) {
+		store := &reconcileOnlyStore{LogStore: newTestStore(t), blockFirstReconcile: true, reconcileEntered: make(chan struct{}), inserts: map[string]int{}}
+		p := limitedPlugin(t, store, 256<<20, 8)
+		p.writerConfig.BatchInterval = "5ms"
+		p.done = make(chan struct{})
+		p.enqueueAgentLogEntry(&logstore.AgentLog{ID: "agent-mid", Timestamp: time.Now()})
+		runBatchWriter(p)
+		t.Cleanup(func() { _ = p.Cleanup() })
+		waitForSignal(t, store.reconcileEntered, "the writer's reconciliation")
+		started := time.Now()
+		_ = p.Cleanup()
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if got := strings.Join(store.reconciled, ","); got != "agent-mid" || store.inserts["agent-mid"] != 1 {
+			t.Fatalf("reconciled %q after %d inserts, want the row reconciled by the drain and inserted once", got, store.inserts["agent-mid"])
+		}
+		for _, deadline := range store.deadlines {
+			if deadline.IsZero() || deadline.After(started.Add(cleanupDrainTimeout+500*time.Millisecond)) {
+				t.Fatalf("the drain's reconciliation ran until %s, past the shutdown deadline", deadline.Format(time.StampMilli))
+			}
+		}
+		if p.droppedRequests.Load() != 0 || p.chargedBytes.Load() != 0 {
+			t.Fatalf("dropped %d, charged %d; want 0, 0", p.droppedRequests.Load(), p.chargedBytes.Load())
+		}
+	})
+	t.Run("drain deadline during reconciliation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		store := &reconcileOnlyStore{LogStore: newTestStore(t), blockFirstReconcile: true, reconcileEntered: make(chan struct{}), inserts: map[string]int{}}
+		p := limitedPlugin(t, store, 256<<20, 8)
+		p.enqueueAgentLogEntry(&logstore.AgentLog{ID: "agent-late", Timestamp: time.Now()})
+		testDone := make(chan struct{})
+		defer close(testDone)
+		go func() {
+			select {
+			case <-store.reconcileEntered:
+				cancel()
+			case <-testDone:
+			}
+		}()
+		p.draining.Store(true)
+		left := p.processBatch(ctx, p.takeQueued(nil))
+		if len(left) != 1 || p.chargedBytes.Load() == 0 {
+			t.Fatalf("handed back %d entries holding %d charged bytes, want the confirmed row still charged", len(left), p.chargedBytes.Load())
+		}
+		p.dropEntries(left) // what the drain does with what is left at its deadline
+		if p.droppedRequests.Load() != 0 || p.chargedBytes.Load() != 0 {
+			t.Fatalf("dropped %d, charged %d: a stored row whose reconciliation was abandoned is not lost", p.droppedRequests.Load(), p.chargedBytes.Load())
+		}
+	})
+}
+
+// cappedLookupStore answers every realtime correction lookup as a call that
+// ran out its time cap, and counts them.
+type cappedLookupStore struct {
+	logstore.LogStore
+	lookups int
+}
+
+// SearchLogs fails the lookups of realtime corrections with a deadline.
+func (s *cappedLookupStore) SearchLogs(ctx context.Context, f logstore.SearchFilters, pg logstore.PaginationOptions) (*logstore.SearchResult, error) {
+	if f.RealtimeInputItemID != "" {
+		s.lookups++
+		return nil, fmt.Errorf("search: %w", context.DeadlineExceeded)
+	}
+	return s.LogStore.SearchLogs(ctx, f, pg)
+}
+
+// TestCorrectionsAfterACappedCallAreRequeued: once one correction's call in
+// a batch ran out its time cap, the other corrections of that batch are sent
+// to the back of the queue without a call, so a hanging lookup holds the
+// writer for one capped call per batch, not one per correction.
+func TestCorrectionsAfterACappedCallAreRequeued(t *testing.T) {
+	store := &cappedLookupStore{LogStore: newTestStore(t)}
+	p, clock := pacedPlugin(t, store)
+	for _, item := range []string{"first", "second", "third"} {
+		p.EnqueueRealtimeTranscript("capped-lookup", clock.Now(), item, "hello", "{}")
+	}
+	p.processBatch(context.Background(), p.takeQueued(nil))
+	if store.lookups != 1 {
+		t.Fatalf("%d lookups in one batch, want 1", store.lookups)
+	}
+	if len(p.writeQueue) != 3 || p.droppedRequests.Load() != 0 {
+		t.Fatalf("%d corrections requeued, %d dropped; want all 3 requeued", len(p.writeQueue), p.droppedRequests.Load())
+	}
+}
+
+// cancelOnNowClock is a fake writer clock that, once armed, cancels a context
+// the next time it is read.
+type cancelOnNowClock struct {
+	*fakeWriterClock
+	armed  atomic.Bool
+	cancel context.CancelFunc
+}
+
+// Now cancels the context when armed, then returns the fake time.
+func (c *cancelOnNowClock) Now() time.Time {
+	if c.armed.CompareAndSwap(true, false) {
+		c.cancel()
+	}
+	return c.fakeWriterClock.Now()
+}
+
+// armingLookupStore ends every correction lookup at the call cap and arms the
+// clock on the first, so the batch is cancelled right after that call.
+type armingLookupStore struct {
+	logstore.LogStore
+	clock   *cancelOnNowClock
+	lookups int
+}
+
+// SearchLogs ends correction lookups at the cap, arming the clock on the first.
+func (s *armingLookupStore) SearchLogs(ctx context.Context, f logstore.SearchFilters, pg logstore.PaginationOptions) (*logstore.SearchResult, error) {
+	if f.RealtimeInputItemID != "" {
+		s.lookups++
+		if s.lookups == 1 {
+			s.clock.armed.Store(true)
+		}
+		return nil, fmt.Errorf("search: %w", context.DeadlineExceeded)
+	}
+	return s.LogStore.SearchLogs(ctx, f, pg)
+}
+
+// TestCorrectionsLeftWhenShutdownEndsTheBatchGoToTheDrain: a correction the
+// batch did not attempt when shutdown cancelled it is handed back for the
+// drain, not sent to a queue producers have filled, where it would be dropped.
+func TestCorrectionsLeftWhenShutdownEndsTheBatchGoToTheDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clock := &cancelOnNowClock{fakeWriterClock: &fakeWriterClock{now: time.Unix(1_800_000_000, 0)}, cancel: cancel}
+	store := &armingLookupStore{LogStore: newTestStore(t), clock: clock}
+	p := limitedPlugin(t, store, 256<<20, 2)
+	p.setWriterClock(clock)
+	p.EnqueueRealtimeTranscript("shutdown-lookup", clock.Now(), "first", "hello", "{}")
+	p.EnqueueRealtimeTranscript("shutdown-lookup", clock.Now(), "second", "hello", "{}")
+	batch := p.takeQueued(nil)
+	second := batch[1]
+	p.enqueueLogEntry(makeTestLog("filler-1"), nil)
+	p.enqueueLogEntry(makeTestLog("filler-2"), nil)
+	left := p.processBatch(ctx, batch)
+	if store.lookups != 1 {
+		t.Fatalf("%d lookups, want only the first correction's", store.lookups)
+	}
+	if len(left) != 1 || left[0] != second {
+		t.Fatalf("handed back %d entries, want the correction the batch did not attempt", len(left))
+	}
+	if second.settled.Load() {
+		t.Fatal("the correction handed back must stay owned for the drain")
+	}
+}
+
+// TestDrainUsesTheShutdownDeadline: the drain's store calls run under the
+// deadline Cleanup set for the handoff and the drain together, not under a
+// fresh timeout of the drain's own.
+func TestDrainUsesTheShutdownDeadline(t *testing.T) {
+	store := &reconcileOnlyStore{LogStore: newTestStore(t), inserts: map[string]int{}}
+	p := limitedPlugin(t, store, 256<<20, 8)
+	p.shutdownDeadline = time.Now().Add(5 * time.Second)
+	p.enqueueAgentLogEntry(&logstore.AgentLog{ID: "agent-deadline", Timestamp: time.Now()})
+	p.drainPending()
+	if len(store.deadlines) != 1 || !store.deadlines[0].Equal(p.shutdownDeadline) {
+		t.Fatalf("drain call deadlines %v, want the shutdown deadline %v", store.deadlines, p.shutdownDeadline)
+	}
+}
+
+// TestDrainWritesAfterTheParentContextEnds: a host may cancel the context the
+// plugin was built with before it runs Cleanup; the drain still writes and
+// reconciles what is left, bounded by the shutdown deadline alone.
+func TestDrainWritesAfterTheParentContextEnds(t *testing.T) {
+	store := &reconcileOnlyStore{LogStore: newTestStore(t), inserts: map[string]int{}}
+	p := limitedPlugin(t, store, 256<<20, 8)
+	parent, cancel := context.WithCancel(context.Background())
+	p.ctx = parent
+	cancel()
+	p.shutdownDeadline = time.Now().Add(5 * time.Second)
+	p.enqueueLogEntry(makeTestLog("drained-after-cancel"), nil)
+	p.enqueueAgentLogEntry(&logstore.AgentLog{ID: "agent-after-cancel", Timestamp: time.Now()})
+	p.drainPending()
+	if _, err := store.FindByID(context.Background(), "drained-after-cancel"); err != nil {
+		t.Fatalf("the drain did not write the row after the parent context ended: %v", err)
+	}
+	if got := strings.Join(store.reconciled, ","); got != "agent-after-cancel" {
+		t.Fatalf("reconciled %q, want the agent row", got)
+	}
+	if p.droppedRequests.Load() != 0 {
+		t.Fatalf("dropped %d", p.droppedRequests.Load())
+	}
 }
