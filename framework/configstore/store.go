@@ -277,6 +277,17 @@ type PricingOverridesQueryParams struct {
 }
 
 // ConfigStore is the interface for the config store.
+// CalendarAlignmentOwner names a governance table whose rows carry calendar_aligned.
+type CalendarAlignmentOwner string
+
+// Owners whose calendar_aligned decides how their budgets' and rate limits' windows reset.
+const (
+	CalendarAlignmentOwnerTeam        CalendarAlignmentOwner = "team"
+	CalendarAlignmentOwnerCustomer    CalendarAlignmentOwner = "customer"
+	CalendarAlignmentOwnerVirtualKey  CalendarAlignmentOwner = "virtual_key"
+	CalendarAlignmentOwnerModelConfig CalendarAlignmentOwner = "model_config"
+)
+
 type ConfigStore interface {
 	// Health check
 	Ping(ctx context.Context) error
@@ -555,6 +566,16 @@ type ConfigStore interface {
 	// tx, the order the usage dump writes them in. No-ops where the database has no row locks.
 	LockBudgetsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error
 	LockRateLimitsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error
+	// GetCalendarAlignment reads every owner row's calendar_aligned by id, locking lockIDs first in id order.
+	GetCalendarAlignment(ctx context.Context, owner CalendarAlignmentOwner, lockIDs []string, tx *gorm.DB) (map[string]bool, error)
+	// GetCalendarAlignmentLimitIDs returns the budgets and rate limits whose windows follow the owners' calendar_aligned.
+	GetCalendarAlignmentLimitIDs(ctx context.Context, owner CalendarAlignmentOwner, ids []string, tx *gorm.DB) ([]string, []string, error)
+	// GetLimitCalendarAlignment reports, for each existing budget and rate limit, whether it follows an aligned owner.
+	GetLimitCalendarAlignment(ctx context.Context, budgetIDs, rateLimitIDs []string, tx *gorm.DB) (map[string]bool, map[string]bool, error)
+	// AdoptBudgetCalendarAlignment and AdoptRateLimitCalendarAlignment move an open window forward onto the
+	// calendar boundary when its owner switches calendar alignment on, keeping usage. They report whether it moved.
+	AdoptBudgetCalendarAlignment(ctx context.Context, budgetID string, now time.Time, tx *gorm.DB) (bool, error)
+	AdoptRateLimitCalendarAlignment(ctx context.Context, rateLimitID string, now time.Time, tx *gorm.DB) (bool, error)
 	// UnlinkCustomerBudgets clears customer_id on the customer's budgets other than keep, for a sync
 	// that replaces or removes the customer's budget link.
 	UnlinkCustomerBudgets(ctx context.Context, customerID string, keep []string, tx *gorm.DB) error

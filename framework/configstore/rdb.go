@@ -6501,6 +6501,339 @@ func lockRowsByIDInOrder(ctx context.Context, tx *gorm.DB, model any, ids []stri
 	return nil
 }
 
+// calendarAlignmentModel is the table that holds owner's calendar_aligned column.
+func calendarAlignmentModel(owner CalendarAlignmentOwner) (any, error) {
+	switch owner {
+	case CalendarAlignmentOwnerTeam:
+		return &tables.TableTeam{}, nil
+	case CalendarAlignmentOwnerCustomer:
+		return &tables.TableCustomer{}, nil
+	case CalendarAlignmentOwnerVirtualKey:
+		return &tables.TableVirtualKey{}, nil
+	case CalendarAlignmentOwnerModelConfig:
+		return &tables.TableModelConfig{}, nil
+	}
+	return nil, fmt.Errorf("unknown calendar alignment owner %q", owner)
+}
+
+// GetCalendarAlignment returns every owner row's calendar_aligned by id. lockIDs are locked first, in id
+// order, so a concurrent write cannot change them between this read and the caller's write.
+func (s *RDBConfigStore) GetCalendarAlignment(ctx context.Context, owner CalendarAlignmentOwner, lockIDs []string, tx *gorm.DB) (map[string]bool, error) {
+	model, err := calendarAlignmentModel(owner)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockRowsByIDInOrder(ctx, tx, model, lockIDs); err != nil {
+		return nil, fmt.Errorf("failed to lock %s rows: %w", owner, err)
+	}
+	var rows []struct {
+		ID              string
+		CalendarAligned bool
+	}
+	if err := tx.WithContext(ctx).Model(model).Select("id", "calendar_aligned").Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("failed to read calendar alignment of %s rows: %w", owner, err)
+	}
+	aligned := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		aligned[row.ID] = row.CalendarAligned
+	}
+	return aligned, nil
+}
+
+// GetCalendarAlignmentLimitIDs returns the budgets and rate limits whose windows follow the given owners'
+// calendar_aligned: budgets naming them, their rate limits, and for a virtual key its provider configs'.
+func (s *RDBConfigStore) GetCalendarAlignmentLimitIDs(ctx context.Context, owner CalendarAlignmentOwner, ids []string, tx *gorm.DB) ([]string, []string, error) {
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	model, err := calendarAlignmentModel(owner)
+	if err != nil {
+		return nil, nil, err
+	}
+	db := tx.WithContext(ctx)
+	var budgetIDs, rateLimitIDs []string
+	budgetColumn := map[CalendarAlignmentOwner]string{
+		CalendarAlignmentOwnerTeam:        "team_id",
+		CalendarAlignmentOwnerCustomer:    "customer_id",
+		CalendarAlignmentOwnerVirtualKey:  "virtual_key_id",
+		CalendarAlignmentOwnerModelConfig: "model_config_id",
+	}[owner]
+	if err := db.Model(&tables.TableBudget{}).Where(budgetColumn+" IN ?", ids).Order("id").Pluck("id", &budgetIDs).Error; err != nil {
+		return nil, nil, fmt.Errorf("failed to read budgets of %s rows: %w", owner, err)
+	}
+	if err := db.Model(model).Where("id IN ? AND rate_limit_id IS NOT NULL AND rate_limit_id <> ''", ids).Order("id").Pluck("rate_limit_id", &rateLimitIDs).Error; err != nil {
+		return nil, nil, fmt.Errorf("failed to read rate limits of %s rows: %w", owner, err)
+	}
+	if owner == CalendarAlignmentOwnerVirtualKey {
+		var providerConfigIDs []uint
+		if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("virtual_key_id IN ?", ids).Order("id").Pluck("id", &providerConfigIDs).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read provider configs of virtual keys: %w", err)
+		}
+		if len(providerConfigIDs) > 0 {
+			var pcBudgets, pcRateLimits []string
+			if err := db.Model(&tables.TableBudget{}).Where("provider_config_id IN ?", providerConfigIDs).Order("id").Pluck("id", &pcBudgets).Error; err != nil {
+				return nil, nil, fmt.Errorf("failed to read budgets of provider configs: %w", err)
+			}
+			if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("id IN ? AND rate_limit_id IS NOT NULL AND rate_limit_id <> ''", providerConfigIDs).Order("id").Pluck("rate_limit_id", &pcRateLimits).Error; err != nil {
+				return nil, nil, fmt.Errorf("failed to read rate limits of provider configs: %w", err)
+			}
+			budgetIDs = append(budgetIDs, pcBudgets...)
+			rateLimitIDs = append(rateLimitIDs, pcRateLimits...)
+		}
+	}
+	return budgetIDs, rateLimitIDs, nil
+}
+
+// limitAlignmentChunk bounds each IN list, below SQLite's default limit on query variables.
+const limitAlignmentChunk = 500
+
+// inChunks calls fn with ids split into lists of at most limitAlignmentChunk.
+func inChunks[T any](ids []T, fn func([]T) error) error {
+	for start := 0; start < len(ids); start += limitAlignmentChunk {
+		if err := fn(ids[start:min(start+limitAlignmentChunk, len(ids))]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ownerAlignment reads calendar_aligned of the given rows of model by id.
+func ownerAlignment(db *gorm.DB, model any, ids []string) (map[string]bool, error) {
+	aligned := map[string]bool{}
+	err := inChunks(ids, func(chunk []string) error {
+		var rows []struct {
+			ID              string
+			CalendarAligned bool
+		}
+		if err := db.Model(model).Select("id", "calendar_aligned").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			aligned[row.ID] = row.CalendarAligned
+		}
+		return nil
+	})
+	return aligned, err
+}
+
+// GetLimitCalendarAlignment reports, for each existing budget and rate limit, whether it follows an
+// aligned owner: a budget its owner's calendar_aligned (a provider config's budget its key's), a rate
+// limit whether any owner linking it is aligned. Rows that don't exist are left out of the maps.
+func (s *RDBConfigStore) GetLimitCalendarAlignment(ctx context.Context, budgetIDs, rateLimitIDs []string, tx *gorm.DB) (map[string]bool, map[string]bool, error) {
+	db := tx.WithContext(ctx)
+	budgets, rateLimits := map[string]bool{}, map[string]bool{}
+
+	type budgetOwners struct {
+		ID               string
+		TeamID           *string
+		CustomerID       *string
+		VirtualKeyID     *string
+		ProviderConfigID *uint
+		ModelConfigID    *string
+	}
+	var budgetRows []budgetOwners
+	if err := inChunks(budgetIDs, func(chunk []string) error {
+		var rows []budgetOwners
+		if err := db.Model(&tables.TableBudget{}).Select("id", "team_id", "customer_id", "virtual_key_id", "provider_config_id", "model_config_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return err
+		}
+		budgetRows = append(budgetRows, rows...)
+		return nil
+	}); err != nil {
+		return nil, nil, fmt.Errorf("failed to read budget owners: %w", err)
+	}
+	var teamIDs, customerIDs, keyIDs, modelConfigIDs []string
+	var providerConfigIDs []uint
+	for _, b := range budgetRows {
+		if b.TeamID != nil {
+			teamIDs = append(teamIDs, *b.TeamID)
+		}
+		if b.CustomerID != nil {
+			customerIDs = append(customerIDs, *b.CustomerID)
+		}
+		if b.VirtualKeyID != nil {
+			keyIDs = append(keyIDs, *b.VirtualKeyID)
+		}
+		if b.ModelConfigID != nil {
+			modelConfigIDs = append(modelConfigIDs, *b.ModelConfigID)
+		}
+		if b.ProviderConfigID != nil {
+			providerConfigIDs = append(providerConfigIDs, *b.ProviderConfigID)
+		}
+	}
+	keyOfProviderConfig := map[uint]string{}
+	if err := inChunks(providerConfigIDs, func(chunk []uint) error {
+		var rows []struct {
+			ID           uint
+			VirtualKeyID string
+		}
+		if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).Select("id", "virtual_key_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			keyOfProviderConfig[row.ID] = row.VirtualKeyID
+			keyIDs = append(keyIDs, row.VirtualKeyID)
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, fmt.Errorf("failed to read provider configs of budgets: %w", err)
+	}
+	teams, err := ownerAlignment(db, &tables.TableTeam{}, teamIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read team alignment: %w", err)
+	}
+	customers, err := ownerAlignment(db, &tables.TableCustomer{}, customerIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read customer alignment: %w", err)
+	}
+	keys, err := ownerAlignment(db, &tables.TableVirtualKey{}, keyIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read virtual key alignment: %w", err)
+	}
+	modelConfigs, err := ownerAlignment(db, &tables.TableModelConfig{}, modelConfigIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read model config alignment: %w", err)
+	}
+	for _, b := range budgetRows {
+		aligned := false
+		if b.TeamID != nil && teams[*b.TeamID] {
+			aligned = true
+		}
+		if b.CustomerID != nil && customers[*b.CustomerID] {
+			aligned = true
+		}
+		if b.VirtualKeyID != nil && keys[*b.VirtualKeyID] {
+			aligned = true
+		}
+		if b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID] {
+			aligned = true
+		}
+		if b.ProviderConfigID != nil && keys[keyOfProviderConfig[*b.ProviderConfigID]] {
+			aligned = true
+		}
+		budgets[b.ID] = aligned
+	}
+
+	if err := inChunks(rateLimitIDs, func(chunk []string) error {
+		var existing []string
+		if err := db.Model(&tables.TableRateLimit{}).Where("id IN ?", chunk).Pluck("id", &existing).Error; err != nil {
+			return err
+		}
+		for _, id := range existing {
+			rateLimits[id] = false
+		}
+		for _, model := range []any{&tables.TableTeam{}, &tables.TableCustomer{}, &tables.TableVirtualKey{}, &tables.TableModelConfig{}} {
+			var linked []string
+			if err := db.Model(model).Where("rate_limit_id IN ? AND calendar_aligned = ?", chunk, true).Pluck("rate_limit_id", &linked).Error; err != nil {
+				return err
+			}
+			for _, id := range linked {
+				if _, ok := rateLimits[id]; ok {
+					rateLimits[id] = true
+				}
+			}
+		}
+		// A provider config's rate limit follows its key.
+		var linked []string
+		if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).
+			Joins("JOIN governance_virtual_keys ON governance_virtual_keys.id = governance_virtual_key_provider_configs.virtual_key_id").
+			Where("governance_virtual_key_provider_configs.rate_limit_id IN ? AND governance_virtual_keys.calendar_aligned = ?", chunk, true).
+			Pluck("governance_virtual_key_provider_configs.rate_limit_id", &linked).Error; err != nil {
+			return err
+		}
+		for _, id := range linked {
+			if _, ok := rateLimits[id]; ok {
+				rateLimits[id] = true
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, fmt.Errorf("failed to read rate limit alignment: %w", err)
+	}
+	return budgets, rateLimits, nil
+}
+
+// forwardOnlyGuard is the WHERE clause that lets a boundary column only move forward. SQLite stores
+// timestamps as text with the writer's offset, so it compares julianday() instants instead.
+func forwardOnlyGuard(db *gorm.DB, column string) string {
+	if db.Dialector.Name() == "sqlite" {
+		return "julianday(" + column + ") < julianday(?)"
+	}
+	return column + " < ?"
+}
+
+// AdoptBudgetCalendarAlignment moves a budget's open window forward onto the calendar boundary once its
+// owner switched calendar alignment on, keeping its usage, as the API does for the same switch. Reports
+// whether the row moved; last_reset never moves back.
+func (s *RDBConfigStore) AdoptBudgetCalendarAlignment(ctx context.Context, budgetID string, now time.Time, tx *gorm.DB) (bool, error) {
+	txDB := tx.WithContext(ctx)
+	var budget tables.TableBudget
+	if err := dbForUpdate(txDB).First(&budget, "id = ?", budgetID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	// Not persisted on the row; the owner has just switched it on.
+	budget.IsCalendarAligned = true
+	if !budget.AdoptCalendarAlignment(now) {
+		return false, nil
+	}
+	budget.RefreshOverrideCyclesRemaining()
+	result := txDB.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableBudget{}).
+		Where("id = ? AND "+forwardOnlyGuard(txDB, "last_reset"), budgetID, budget.LastReset).
+		Updates(map[string]any{
+			"last_reset":                budget.LastReset,
+			"override_amount":           budget.OverrideAmount,
+			"override_mode":             budget.OverrideMode,
+			"override_cycles_remaining": budget.OverrideCyclesRemaining,
+			"override_cycles_total":     budget.OverrideCyclesTotal,
+			"override_anchor_reset":     budget.OverrideAnchorReset,
+		})
+	if result.Error != nil {
+		return false, s.parseGormError(result.Error)
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// AdoptRateLimitCalendarAlignment is AdoptBudgetCalendarAlignment for a rate limit: the token and request
+// boundaries each move forward onto the calendar grid under their own guard, usage untouched.
+func (s *RDBConfigStore) AdoptRateLimitCalendarAlignment(ctx context.Context, rateLimitID string, now time.Time, tx *gorm.DB) (bool, error) {
+	txDB := tx.WithContext(ctx)
+	var rateLimit tables.TableRateLimit
+	if err := dbForUpdate(txDB).First(&rateLimit, "id = ?", rateLimitID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	before := rateLimit
+	rateLimit.IsCalendarAligned = true
+	if !rateLimit.AdoptCalendarAlignment(now) {
+		return false, nil
+	}
+	moved := false
+	for _, column := range []struct {
+		name          string
+		before, after time.Time
+	}{
+		{"token_last_reset", before.TokenLastReset, rateLimit.TokenLastReset},
+		{"request_last_reset", before.RequestLastReset, rateLimit.RequestLastReset},
+	} {
+		if column.after.Equal(column.before) {
+			continue
+		}
+		result := txDB.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableRateLimit{}).
+			Where("id = ? AND "+forwardOnlyGuard(txDB, column.name), rateLimitID, column.after).
+			Update(column.name, column.after)
+		if result.Error != nil {
+			return false, s.parseGormError(result.Error)
+		}
+		moved = moved || result.RowsAffected > 0
+	}
+	return moved, nil
+}
+
 // LockBudgetsForUpdate locks the given budget rows in id order for the rest of tx. Taking them up front
 // keeps later writes in the same transaction from locking them in another order than the usage dump.
 func (s *RDBConfigStore) LockBudgetsForUpdate(ctx context.Context, ids []string, tx *gorm.DB) error {
