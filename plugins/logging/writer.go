@@ -146,6 +146,7 @@ type writeQueueEntry struct {
 	// queuedBytes is what this entry added to LoggerPlugin.queuedLogBytes when it
 	// was queued; the batch writer subtracts it when it takes the entry.
 	queuedBytes int64
+	flushed     chan struct{} // non-nil marks a FlushWrites marker
 }
 
 // batchWriter is the single writer goroutine that drains the write queue
@@ -216,8 +217,12 @@ func (p *LoggerPlugin) batchWriter() {
 			p.queuedLogBytes.Add(-entry.queuedBytes)
 			batch = append(batch, entry)
 			batchBytes += estimateWriteQueueEntrySize(entry)
-			if len(batch) >= writerConfig.MaxBatchSize || batchBytes >= writerConfig.MaxBatchBytes {
+			if len(batch) >= writerConfig.MaxBatchSize || batchBytes >= writerConfig.MaxBatchBytes || entry.flushed != nil {
 				flush()
+				// A marker always flushes the batch the moment it arrives, so it is the only one in the batch.
+				if entry.flushed != nil && p.batchCtx.Err() == nil {
+					close(entry.flushed)
+				}
 				if p.batchCtx.Err() != nil {
 					// Cancelled during the flush: do not race the Done case below
 					// against a still-busy queue, hand off now.
@@ -756,8 +761,16 @@ func (p *LoggerPlugin) cleanupStalePendingLogs() {
 	})
 	p.pendingLogsToInject.Range(func(key, value any) bool {
 		if pending, ok := value.(*pendingInjectEntries); ok {
-			if pending.createdAt.Before(cutoff) {
-				p.pendingLogsToInject.Delete(key)
+			// Only the path that removes the container owns its rows; Inject may have taken it already.
+			if pending.createdAt.Before(cutoff) && p.pendingLogsToInject.CompareAndDelete(key, pending) {
+				pending.mu.Lock()
+				// A producer that loaded this container before the delete sees drained and writes its row
+				// directly, instead of parking a claim nobody releases.
+				pending.drained = true
+				for _, entry := range pending.entries {
+					releaseUsageClaim(entry)
+				}
+				pending.mu.Unlock()
 			}
 		}
 		return true
@@ -819,8 +832,14 @@ func (p *LoggerPlugin) cleanupStalePendingLogs() {
 	})
 	p.pendingRelayLogsToInject.Range(func(key, value any) bool {
 		if pending, ok := value.(*pendingRelayInjectEntries); ok {
-			if pending.createdAt.Before(cutoff) {
-				p.pendingRelayLogsToInject.Delete(key)
+			if pending.createdAt.Before(cutoff) && p.pendingRelayLogsToInject.CompareAndDelete(key, pending) {
+				pending.mu.Lock()
+				// As above: a late producer writes its row directly instead of parking it here.
+				pending.drained = true
+				for _, item := range pending.entries {
+					item.claim.Unpark()
+				}
+				pending.mu.Unlock()
 			}
 		}
 		return true
@@ -962,6 +981,7 @@ func (p *LoggerPlugin) claimStaleMCPEntry(key any) (*logstore.MCPToolLog, bool) 
 // from cascading into request handling goroutines.
 func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry *logstore.Log)) {
 	if p.closed.Load() {
+		releaseUsageClaim(entry)
 		return
 	}
 	// A row under gateway safeguard review waits for its verdicts. It is held with the
@@ -1088,6 +1108,9 @@ func (p *LoggerPlugin) sendLogToQueue(entry *writeQueueEntry) (queued bool) {
 	if row == nil {
 		row = entry.logUpdate
 	}
+	// Released after the send, queued or dropped, so a usage sync that sees the claim gone also finds the
+	// row ahead of its flush marker.
+	defer releaseUsageClaim(row)
 	p.prepareLogForQueue(row)
 	entry.queuedBytes = int64(estimateLogEntrySize(row))
 	if total := p.queuedLogBytes.Add(entry.queuedBytes); total > int64(p.writerConfig.MaxBatchBytes) && total != entry.queuedBytes {
