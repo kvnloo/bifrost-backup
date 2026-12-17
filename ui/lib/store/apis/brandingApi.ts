@@ -1,4 +1,7 @@
+import type { BrandingState } from "@/lib/utils/brandingCache";
 import { baseApi } from "./baseApi";
+
+export type { BrandingState };
 
 /**
  * custom branding.
@@ -12,16 +15,6 @@ import { baseApi } from "./baseApi";
  * The response carries URLs rather than base64 so the images are fetched and
  * cached by the browser as ordinary assets instead of riding along in JSON.
  */
-export interface BrandingState {
-	/** True when at least one slot is overridden. */
-	enabled: boolean;
-	has_logo: boolean;
-	has_icon: boolean;
-	/** Content-versioned; empty when the slot uses the Bifrost default. */
-	logo_url?: string;
-	icon_url?: string;
-	updated_at?: string;
-}
 
 /**
  * Upload payload, applied as a merge:
