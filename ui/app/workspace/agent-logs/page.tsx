@@ -30,6 +30,7 @@ import { AgentLogDetailSheet } from "./views/agentLogDetailsSheet";
 import { AgentLogsDataTable } from "./views/agentLogsTable";
 import { createAgentColumns, getAgentColumnLabels } from "./views/columns";
 import { AgentEmptyState } from "./views/emptyState";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // Filters carried in the URL, matching the backend's query parameter names.
 // The multi-value ones round-trip as comma-separated lists, so pre-existing
@@ -197,8 +198,7 @@ export default function AgentLogsPage() {
 	} = useGetAgentLogsQuery(
 		{ filters, pagination, groupSessions: grouped },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -210,8 +210,7 @@ export default function AgentLogsPage() {
 		isLoading: probeIsLoading,
 		refetch: refetchProbe,
 	} = useGetAgentLogsQuery(PROBE_ARGS, {
-		pollingInterval: 30000,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(30000),
 	});
 	const hasAnyLogs = (probeData?.pagination?.total_count ?? 0) > 0;
 
@@ -222,8 +221,7 @@ export default function AgentLogsPage() {
 	} = useGetAgentLogStatsQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -234,8 +232,7 @@ export default function AgentLogsPage() {
 	} = useGetAgentHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 

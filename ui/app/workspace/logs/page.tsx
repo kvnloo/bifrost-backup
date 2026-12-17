@@ -32,6 +32,7 @@ import { getLiveToggleState } from "@/lib/utils/timeRange";
 import { parseAsBoolean, parseAsFloat, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const loadLogDetailSheet = () => import("@/app/workspace/logs/sheets/logDetailsSheet");
 const loadSessionDetailsSheet = () => import("@/app/workspace/logs/sheets/sessionDetailsSheet");
@@ -388,8 +389,7 @@ export default function LogsPage() {
 			groupSessions: grouped,
 		},
 		{
-			pollingInterval: showEmptyState || polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(showEmptyState || polling ? 10000 : 0),
 		},
 	);
 
@@ -404,8 +404,7 @@ export default function LogsPage() {
 			comparePrevious: true,
 		},
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -419,8 +418,7 @@ export default function LogsPage() {
 	} = useGetLogsLatencyHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -431,8 +429,7 @@ export default function LogsPage() {
 	} = useGetLogsCostHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -446,8 +443,7 @@ export default function LogsPage() {
 			filters,
 		},
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 

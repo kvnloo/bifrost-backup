@@ -30,6 +30,7 @@ import { MCPEmptyState } from "./views/emptyState";
 import { McpHeaderView } from "./views/mcpHeaderView";
 import { MCPMetricStrip } from "./views/mcpMetricStrip";
 import { MCPLogsDataTable } from "./views/mcpLogsTable";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const loadMCPLogDetailSheet = () => import("./views/mcpLogDetailsSheet");
 const MCPLogDetailSheet = lazy(() => loadMCPLogDetailSheet().then((mod) => ({ default: mod.MCPLogDetailSheet })));
@@ -169,8 +170,7 @@ export default function MCPLogsPage() {
 	} = useGetMCPLogsQuery(
 		{ filters, pagination },
 		{
-			pollingInterval: showEmptyState || polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(showEmptyState || polling ? 10000 : 0),
 		},
 	);
 
@@ -182,8 +182,7 @@ export default function MCPLogsPage() {
 	} = useGetMCPLogsStatsQuery(
 		{ filters, comparePrevious: true },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -197,8 +196,7 @@ export default function MCPLogsPage() {
 	} = useGetMCPHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 	const {
@@ -208,8 +206,7 @@ export default function MCPLogsPage() {
 	} = useGetMCPCostHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 	const {
@@ -219,8 +216,7 @@ export default function MCPLogsPage() {
 	} = useGetMCPLatencyHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
