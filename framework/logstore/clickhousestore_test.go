@@ -7,6 +7,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1629,6 +1630,12 @@ func TestClickHouseNodeUsageCursorDoesNotRewind(t *testing.T) {
 	}
 	require.NoError(t, store.CreateIfNotExists(ctx, mk("ch-usage-1", base, 1.0)))
 	require.NoError(t, store.CreateIfNotExists(ctx, mk("ch-usage-2", base.Add(200*time.Millisecond), 2.0)))
+	// The scan leaves rows numbered within ClickHouseLateWindow and ClickHouseMaxClockSkew for a later scan.
+	// Zero for both reads every row numbered so far, so the test does not depend on how far the server's
+	// number generator runs ahead.
+	oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
+	ClickHouseLateWindow, ClickHouseMaxClockSkew = 0, 0
+	t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
 
 	first, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base.Add(-time.Hour)})
 	require.NoError(t, err)
@@ -2665,4 +2672,546 @@ func TestClickHouseHybridReadsPeerStore(t *testing.T) {
 	require.NoError(t, us.DeleteLogs(ctx, []string{"ch-eu"}))
 	assert.Equal(t, 0, euBucket.Len())
 	assert.Equal(t, 0, usBucket.Len())
+}
+
+// TestClickHouseUsageTotalsReadsAroundTheCut checks the usage read on ClickHouse: chunks of rows in snowflake
+// order, the window bound, a row whose inc_number is the column default rather than its own (read once, by
+// timestamp), and a second CatchUp that reads only the rows logged since.
+func TestClickHouseUsageTotalsReadsAroundTheCut(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	// The test drops and re-adds mcp_tool_logs.inc_number. The test database may be fresh or upgraded, so the
+	// cleanup puts back the definition the test found.
+	var column struct {
+		Type              string
+		DefaultExpression string
+	}
+	require.NoError(t, ch.db.Raw("SELECT type, default_expression FROM system.columns WHERE database = currentDatabase() AND table = 'mcp_tool_logs' AND name = 'inc_number'").Scan(&column).Error)
+	require.NotEmpty(t, column.Type)
+	t.Cleanup(func() {
+		restore := "ALTER TABLE mcp_tool_logs ADD COLUMN inc_number " + column.Type
+		if column.DefaultExpression != "" {
+			restore += " DEFAULT " + column.DefaultExpression
+		}
+		for _, statement := range []string{
+			"ALTER TABLE mcp_tool_logs DROP INDEX IF EXISTS idx_mcp_logs_inc_number",
+			"ALTER TABLE mcp_tool_logs DROP COLUMN IF EXISTS inc_number",
+			restore,
+			"ALTER TABLE mcp_tool_logs ADD INDEX idx_mcp_logs_inc_number inc_number TYPE minmax GRANULARITY 1",
+		} {
+			if err := ch.db.Exec(statement).Error; err != nil {
+				t.Errorf("restoring mcp_tool_logs.inc_number: %s: %v", statement, err)
+			}
+		}
+	})
+	oldSpan, oldWindow, oldSkew := UsageChunkSpan, ClickHouseLateWindow, ClickHouseMaxClockSkew
+	UsageChunkSpan, ClickHouseLateWindow = 2, 200*time.Millisecond
+	t.Cleanup(func() { UsageChunkSpan, ClickHouseLateWindow, ClickHouseMaxClockSkew = oldSpan, oldWindow, oldSkew })
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	logRow := func(id string, when time.Time, status string, cost float64, tokens int) {
+		t.Helper()
+		require.NoError(t, ch.CreateIfNotExists(ctx, &Log{
+			ID: id, Timestamp: when, Object: "chat.completion", Provider: "openai", Model: "m", Status: status,
+			Cost: &cost, TotalTokens: tokens, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"},
+		}))
+	}
+	for i, id := range []string{"a", "b", "c", "d", "e"} {
+		logRow(id, now.Add(-time.Duration(i+1)*time.Minute), "success", 1, 10)
+	}
+	logRow("too-old", now.Add(-72*time.Hour), "success", 100, 1000)
+	// mcp_tool_logs as an older release left it: rows and no inc_number. Adding the column the way the
+	// migration does leaves the legacy row NULL and numbers the rows inserted after.
+	require.NoError(t, ch.db.Exec("ALTER TABLE mcp_tool_logs DROP INDEX IF EXISTS idx_mcp_logs_inc_number").Error)
+	require.NoError(t, ch.db.Exec("ALTER TABLE mcp_tool_logs DROP COLUMN inc_number").Error)
+	require.NoError(t, ch.db.Exec(`INSERT INTO mcp_tool_logs (id, timestamp, tool_name, server_label, status, cost, budget_ids, rate_limit_ids, created_at)
+VALUES ('legacy', now64(3) - INTERVAL 1 HOUR, 't', 's', 'success', 2, '["b1"]', '["r1"]', now64(3) - INTERVAL 1 HOUR)`).Error)
+	existing, err := clickhouseExistingColumns(ctx, ch.db, "mcp_tool_logs")
+	require.NoError(t, err)
+	require.NoError(t, clickhouseAddIncNumber(ctx, ch.db, "mcp_tool_logs", "", existing, testLogger{}))
+	budgets, limits, cost := `["b1"]`, `["r1"]`, 3.0
+	require.NoError(t, ch.BatchCreateMCPToolLogsIfNotExists(ctx, []*MCPToolLog{{ID: "tool", Timestamp: now.Add(-10 * time.Minute), ToolName: "t", ServerLabel: "s", Status: "success", Cost: &cost, BudgetIDs: &budgets, RateLimitIDs: &limits, CreatedAt: now}}))
+	var nulls []string
+	require.NoError(t, ch.db.Raw("SELECT id FROM mcp_tool_logs WHERE ifNull(inc_number, -1) = -1").Scan(&nulls).Error)
+	require.Equal(t, []string{"legacy"}, nulls, "only the row from before the column is unnumbered")
+
+	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	progress, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	requireTotals(t, totals, 10, 50, 7, "five numbered logs and the numbered tool call in chunks of two, plus the legacy row once")
+	require.EqualValues(t, 7, totals.Rows())
+	first := progress.Cut["logs"]
+	lag, err := totals.Lag(ctx)
+	require.NoError(t, err)
+	require.Zero(t, lag)
+
+	logRow("late", now.Add(-30*time.Minute), "success", 1, 10)
+	progress, err = totals.CatchUp(ctx)
+	require.NoError(t, err)
+	require.Greater(t, progress.Cut["logs"], first)
+	requireTotals(t, totals, 11, 60, 8, "the second catch-up reads the late row only, and not the legacy row again")
+
+	// The ghost reader leaves rows numbered within ClickHouseLateWindow and ClickHouseMaxClockSkew for the next
+	// scan. The rows take numbers two hours apart around the server's current number, against a window and
+	// then a skew of an hour that drop to zero between the scans, so no step depends on how long the test takes.
+	ClickHouseLateWindow, ClickHouseMaxClockSkew = time.Hour, 0
+	var current int64
+	require.NoError(t, ch.db.Raw("SELECT toInt64(generateSnowflakeID())").Scan(&current).Error)
+	ghost := func(id string, number int64) {
+		t.Helper()
+		require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, budget_ids, cluster_node_id, inc_number)
+VALUES (?, now64(3), 'chat.completion', 'openai', 'm', 'success', 1, '["b1"]', 'n1', ?)`, id, number).Error)
+	}
+	ghost("ghost-old", current-((2*time.Hour).Milliseconds()<<22))
+	ghost("ghost-fresh", current)
+	agg, err := ch.GetNodeUsageAfter(ctx, "n1", NodeUsageCursor{Timestamp: now.Add(-time.Hour)})
+	require.NoError(t, err)
+	require.Equal(t, 1, agg.RowCount, "the row numbered within the window waits for the next scan")
+	ClickHouseLateWindow, ClickHouseMaxClockSkew = 0, time.Hour
+	agg, err = ch.GetNodeUsageAfter(ctx, "n1", agg.NextCursor)
+	require.NoError(t, err)
+	require.Zero(t, agg.RowCount, "the row numbered within the skew waits too")
+	ClickHouseMaxClockSkew = 0
+	agg, err = ch.GetNodeUsageAfter(ctx, "n1", agg.NextCursor)
+	require.NoError(t, err)
+	require.Equal(t, 1, agg.RowCount, "the next scan picks it up, by inc_number")
+}
+
+// TestClickHouseSweepLateFindsRowsThatAppearBelowACut checks the late-row sweep: a row that takes a number
+// below a cut but becomes readable after the cut was read, as an insert on another replica can, is found
+// once the window has passed. Its usage goes to the counters still followed and is returned for the
+// counters already retired, and a second sweep finds nothing.
+func TestClickHouseSweepLateFindsRowsThatAppearBelowACut(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	oldWindow := ClickHouseLateWindow
+	ClickHouseLateWindow = 300 * time.Millisecond
+	t.Cleanup(func() { ClickHouseLateWindow = oldWindow })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cost := 1.0
+	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
+		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
+
+	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	progress, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	requireTotals(t, totals, 1, 10, 1, "the on-time row")
+	require.True(t, totals.Pending())
+	// The budget's batch is committed; the rate limit's is not yet.
+	totals.Retire(UsageBudget, "b1")
+
+	// A row numbered just below the cut that only now becomes readable.
+	cut := progress.Cut["logs"]
+	require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids, inc_number)
+VALUES ('late', now64(3) - INTERVAL 30 SECOND, 'chat.completion', 'openai', 'm', 'success', 5, 7, '["b1"]', '["r1"]', ?)`, cut-1).Error)
+
+	late, err := totals.SweepLate(ctx, true)
+	require.NoError(t, err)
+	require.False(t, totals.Pending())
+	require.Len(t, late, 1)
+	require.Equal(t, UsageBudget, late[0].Kind)
+	require.Equal(t, "b1", late[0].ID)
+	require.Equal(t, 5.0, late[0].Value)
+	got, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	require.Equal(t, 17.0, got, "the followed rate limit gets the late row's tokens")
+	got, _, _ = totals.Value(UsageRateLimitRequests, "r1")
+	require.Equal(t, 2.0, got)
+
+	_, err = totals.CatchUp(ctx)
+	require.NoError(t, err)
+	late, err = totals.SweepLate(ctx, true)
+	require.NoError(t, err)
+	require.Empty(t, late, "a row found once is not found again")
+	got, _, _ = totals.Value(UsageRateLimitTokens, "r1")
+	require.Equal(t, 17.0, got)
+}
+
+// TestClickHouseSweepLateReachesBackByTheClockSkew checks that the sweep also finds a late row numbered below
+// the cut by more than ClickHouseLateWindow but within ClickHouseMaxClockSkew, as a row inserted on a server
+// whose clock is behind gets, and not one numbered further back than both.
+func TestClickHouseSweepLateReachesBackByTheClockSkew(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
+	ClickHouseLateWindow, ClickHouseMaxClockSkew = 300*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cost := 1.0
+	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
+		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
+
+	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	progress, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	requireTotals(t, totals, 1, 10, 1, "the on-time row")
+
+	// Rows that only now become readable: one numbered 2s below the cut, past the window but within the
+	// skew, and one numbered 6s below it, past both.
+	cut := progress.Cut["logs"]
+	for id, back := range map[string]time.Duration{"skewed": 2 * time.Second, "too-far": 6 * time.Second} {
+		require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids, inc_number)
+VALUES (?, now64(3) - INTERVAL 30 SECOND, 'chat.completion', 'openai', 'm', 'success', 5, 7, '["b1"]', '["r1"]', ?)`, id, cut-(back.Milliseconds()<<22)).Error)
+	}
+
+	_, err = totals.SweepLate(ctx, true)
+	require.NoError(t, err)
+	requireTotals(t, totals, 6, 17, 2, "only the row within the skew is swept")
+}
+
+// TestClickHouseUsageReadsTheMarkers checks the ClickHouse marker match: a marked row counts no request or
+// no tokens, and a caller's key of a marker's name marks nothing.
+func TestClickHouseUsageReadsTheMarkers(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	write := func(id string, skipRequests, skipTokens bool, metadata map[string]any) {
+		t.Helper()
+		cost := 1.0
+		require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: id, Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
+			Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"},
+			MetadataParsed: metadata, GovernanceSkipRequests: skipRequests, GovernanceSkipTokens: skipTokens}))
+	}
+	write("settlement", true, false, map[string]any{MetadataSkipRequests: false})
+	write("stored run read", false, true, nil)
+	write("labelled", false, false, map[string]any{MetadataSkipRequests: true, MetadataSkipTokens: "true"})
+	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	_, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	requireTotals(t, totals, 3, 20, 2, "the settlement counts no request, the stored run read no tokens")
+
+	// Each marker drops only its own count, on its own row, and caller metadata sets neither.
+	rows, err := ch.ReadUsageRowsByID(ctx, "logs", []string{"settlement", "stored run read", "labelled"})
+	require.NoError(t, err)
+	got := make(map[string][2]int64, len(rows))
+	for _, row := range rows {
+		got[row.ID] = [2]int64{row.Requests, row.Tokens}
+	}
+	require.Equal(t, map[string][2]int64{
+		"settlement":      {0, 10},
+		"stored run read": {1, 0},
+		"labelled":        {1, 10},
+	}, got, "requests and tokens per row")
+}
+
+// failingSweepReader fails one read of the logs table once armed, so a test can stop a sweep partway.
+type failingSweepReader struct {
+	UsageCutReader
+	armed  bool
+	reads  int
+	failAt int
+}
+
+// ReadUsageRows fails the failAt-th read of logs after the reader is armed, and reads through otherwise.
+func (r *failingSweepReader) ReadUsageRows(ctx context.Context, table string, after, upTo int64, since time.Time) ([]UsageRow, int64, error) {
+	if r.armed && table == "logs" {
+		r.reads++
+		if r.reads == r.failAt {
+			return nil, 0, errors.New("read failed")
+		}
+	}
+	return r.UsageCutReader.ReadUsageRows(ctx, table, after, upTo, since)
+}
+
+// TestClickHouseSweepLateReturnsPartialChargesOnce checks that a sweep that fails partway returns the charges
+// it found before the error, and that the retry returns only the rest, not those again.
+func TestClickHouseSweepLateReturnsPartialChargesOnce(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	oldSpan, oldWindow, oldSkew := UsageChunkSpan, ClickHouseLateWindow, ClickHouseMaxClockSkew
+	UsageChunkSpan, ClickHouseLateWindow, ClickHouseMaxClockSkew = 2, 300*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { UsageChunkSpan, ClickHouseLateWindow, ClickHouseMaxClockSkew = oldSpan, oldWindow, oldSkew })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// The on-time row is numbered a minute back, below any window the sweep reads, so where it sorts among
+	// the late rows does not depend on how long the test takes.
+	var current int64
+	require.NoError(t, ch.db.Raw("SELECT toInt64(generateSnowflakeID())").Scan(&current).Error)
+	require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids, inc_number)
+VALUES ('on-time', now64(3) - INTERVAL 1 MINUTE, 'chat.completion', 'openai', 'm', 'success', 1, 10, '["b1"]', '["r1"]', ?)`, current-(time.Minute.Milliseconds()<<22)).Error)
+
+	reader := &failingSweepReader{UsageCutReader: ch, failAt: 2}
+	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	progress, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	totals.Retire(UsageBudget, "b1")
+
+	// Two rows that only now become readable, 3s and 1s below the cut. The sweep reads them in separate
+	// chunks, and the second chunk's read fails the first time.
+	cut := progress.Cut["logs"]
+	for id, row := range map[string]struct {
+		back time.Duration
+		cost float64
+	}{"late-1": {3 * time.Second, 5}, "late-2": {time.Second, 7}} {
+		require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids, inc_number)
+VALUES (?, now64(3) - INTERVAL 30 SECOND, 'chat.completion', 'openai', 'm', 'success', ?, 1, '["b1"]', '["r1"]', ?)`, id, row.cost, cut-(row.back.Milliseconds()<<22)).Error)
+	}
+
+	reader.armed = true
+	late, err := totals.SweepLate(ctx, true)
+	require.Error(t, err)
+	require.Len(t, late, 1, "the charge found before the error comes back with it")
+	require.Equal(t, 5.0, late[0].Value)
+	require.True(t, totals.Pending(), "the window the error stopped stays queued")
+
+	late, err = totals.SweepLate(ctx, true)
+	require.NoError(t, err)
+	require.Len(t, late, 1, "the retry returns only the charge not returned yet")
+	require.Equal(t, 7.0, late[0].Value)
+	require.False(t, totals.Pending())
+}
+
+// TestClickHouseSweepLateSetsProcessingRowsAside checks that a late row the sweep finds still processing is
+// set aside like one CatchUp reads: once final, the next CatchUp adds it to the counters still followed, and
+// a retired counter gets nothing from it, since the request charges that counter itself when it finishes.
+func TestClickHouseSweepLateSetsProcessingRowsAside(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	oldWindow := ClickHouseLateWindow
+	ClickHouseLateWindow = 300 * time.Millisecond
+	t.Cleanup(func() { ClickHouseLateWindow = oldWindow })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cost := 1.0
+	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
+		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
+
+	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	progress, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	requireTotals(t, totals, 1, 10, 1, "the on-time row")
+	totals.Retire(UsageBudget, "b1")
+
+	// A row numbered just below the cut that becomes readable late, while its request is still running.
+	stamp := now.Add(-30 * time.Second).UnixMilli()
+	late := func(status string, cost float64, tokens int) {
+		t.Helper()
+		require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids, inc_number)
+VALUES ('late', fromUnixTimestamp64Milli(?), 'chat.completion', 'openai', 'm', ?, ?, ?, '["b1"]', '["r1"]', ?)`, stamp, status, cost, tokens, progress.Cut["logs"]-1).Error)
+	}
+	late("processing", 0, 0)
+	found, err := totals.SweepLate(ctx, true)
+	require.NoError(t, err)
+	require.Empty(t, found, "a processing row charges no retired counter")
+
+	// The request finishes; the next CatchUp settles the row into the counter still followed.
+	late("success", 5, 7)
+	_, err = totals.CatchUp(ctx)
+	require.NoError(t, err)
+	got, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	require.Equal(t, 17.0, got)
+	got, _, _ = totals.Value(UsageRateLimitRequests, "r1")
+	require.Equal(t, 2.0, got)
+	_, _, ok := totals.Value(UsageBudget, "b1")
+	require.False(t, ok, "the retired budget is not followed")
+	found, err = totals.SweepLate(ctx, true)
+	require.NoError(t, err)
+	require.Empty(t, found, "the settled row is not found again as late")
+}
+
+// TestClickHouseUsageReadKeepsRowsThatShareANumber checks that rows two replicas gave the same number are all
+// read when a full chunk ends among them.
+func TestClickHouseUsageReadKeepsRowsThatShareANumber(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	oldSpan := UsageChunkSpan
+	UsageChunkSpan = 2
+	t.Cleanup(func() { UsageChunkSpan = oldSpan })
+	ctx := context.Background()
+	var current int64
+	require.NoError(t, ch.db.Raw("SELECT toInt64(generateSnowflakeID())").Scan(&current).Error)
+	// One row on its own, then two rows sharing the next number: the first chunk of two ends between them.
+	for i, number := range []int64{current - 2<<22, current - 1<<22, current - 1<<22} {
+		require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids, inc_number)
+VALUES (?, now64(3) - INTERVAL 1 MINUTE, 'chat.completion', 'openai', 'm', 'success', 1, 10, '["b1"]', '["r1"]', ?)`, fmt.Sprintf("tie-%d", i), number).Error)
+	}
+	totals := NewUsageTotals(ch, usageTestCounters(time.Now().Add(-48*time.Hour)))
+	_, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	requireTotals(t, totals, 3, 30, 3, "all three rows, including the two that share a number")
+}
+
+// TestClickHouseUsageReadSkipsByIndex checks that a chunk of the usage read touches only the granules of its
+// number span, through idx_logs_inc_number, instead of the whole table.
+func TestClickHouseUsageReadSkipsByIndex(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	require.NoError(t, ch.CheckUsageIndexes(ctx))
+	require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids)
+SELECT concat('s', toString(number)), now64(3) - toIntervalSecond(number % 3600), 'chat.completion', 'openai', 'm', 'success', 0.5, 3, '["b1"]', '["r1"]' FROM numbers(200000)`).Error)
+	// Rows inserted in one block share their snowflake time, so the old rows go in as an earlier, separate block.
+	var cut int64
+	require.NoError(t, ch.db.Raw("SELECT toInt64(generateSnowflakeID())").Scan(&cut).Error)
+	// The row after the cut takes a number one second into the span, set here so the test does not depend on
+	// how long it runs. It is processing and names no counter, like a request still running.
+	require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, inc_number)
+VALUES ('after-cut', now64(3), 'chat.completion', 'openai', 'gpt-4o', 'processing', ?)`, cut+(1000<<22)).Error)
+	source, err := usageSourceOf("logs")
+	require.NoError(t, err)
+	var rows int64
+	require.NoError(t, ch.db.Raw("SELECT count() FROM logs WHERE inc_number > ? AND inc_number <= ?", cut, cut+(5000<<22)).Scan(&rows).Error)
+	require.EqualValues(t, 1, rows)
+	read, reached, err := ch.readClickHouseUsageRows(ctx, source, cut, cut+(5000<<22), time.Time{})
+	require.NoError(t, err)
+	require.Empty(t, read, "the row after the cut is processing and names no counter")
+	require.Equal(t, cut+(5000<<22), reached)
+	require.NoError(t, ch.db.Exec("SYSTEM FLUSH LOGS").Error)
+	// The driver writes the bound numbers into the query text, so the read under test is the one query that
+	// names this cut.
+	var scanned []int64
+	require.NoError(t, ch.db.Raw(`SELECT read_rows FROM system.query_log WHERE type = 'QueryFinish' AND query LIKE ? AND event_time > now() - 300`,
+		fmt.Sprintf("SELECT id, timestamp%%inc_number > %d AND inc_number <= %d%%", cut, cut+(5000<<22))).Scan(&scanned).Error)
+	require.Len(t, scanned, 1, "the query log records the read")
+	require.Less(t, scanned[0], int64(100000), "the minmax index skips the 200k rows outside the span")
+}
+
+// TestClickHouseUsageInsertPattern checks which insert texts the ClickHouse cut waits for, and the database
+// each one names.
+func TestClickHouseUsageInsertPattern(t *testing.T) {
+	pattern := regexp.MustCompile(clickHouseUsageInsert())
+	for query, database := range map[string]string{
+		"INSERT INTO `logs` (`id`, `timestamp`) VALUES":         "",
+		"insert into logs(id) values":                           "",
+		"Insert Into logs (id) VALUES":                          "",
+		"INSERT INTO logs":                                      "",
+		"/* writer */ INSERT INTO TABLE mcp_tool_logs SELECT 1": "",
+		"INSERT INTO bifrost_test.logs (id) VALUES":             "bifrost_test",
+		"INSERT INTO `bifrost_test`.`relay_logs` FORMAT Native": "bifrost_test",
+	} {
+		match := pattern.FindStringSubmatch(query)
+		require.NotNil(t, match, query)
+		require.Equal(t, database, match[1], query)
+	}
+	for _, query := range []string{
+		"INSERT INTO logs_archive SELECT * FROM logs",
+		"INSERT INTO Logs SELECT 1",
+		"INSERT INTO other.some_logs SELECT 1",
+		"INSERT INTO async_jobs (id) VALUES",
+		"SELECT * FROM logs",
+	} {
+		require.Nil(t, pattern.FindStringSubmatch(query), query)
+	}
+}
+
+// TestClickHouseUsageCutWaitsOnlyForUsageInserts checks that a cut waits for a running insert into a usage
+// table of its database, and not for a longer insert into another table whose name starts like one.
+func TestClickHouseUsageCutWaitsOnlyForUsageInserts(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("CREATE TABLE IF NOT EXISTS logs_archive_cut_test (n UInt64) ENGINE = Null").Error)
+	t.Cleanup(func() { _ = ch.db.Exec("DROP TABLE IF EXISTS logs_archive_cut_test").Error })
+	var database string
+	require.NoError(t, ch.db.Raw("SELECT currentDatabase()").Scan(&database).Error)
+
+	// Both inserts sleep on every row and keep none, so they run a known time and write nothing. They run under
+	// a context the test owns, with a deadline, and the cleanup cancels it before it joins them.
+	// Each insert has its own query_id, so the poll and the kill below touch only this test's inserts.
+	insertCtx, cancelInserts := context.WithTimeout(context.Background(), 20*time.Second)
+	unrelatedID := fmt.Sprintf("usage-cut-test-unrelated-%d", time.Now().UnixNano())
+	usageID := fmt.Sprintf("usage-cut-test-usage-%d", time.Now().UnixNano())
+	var inserts sync.WaitGroup
+	t.Cleanup(func() {
+		cancelInserts()
+		// Cancelling stops the client; the kill stops the server from sleeping through the rest.
+		if err := ch.db.Exec("KILL QUERY WHERE query_id IN (?, ?) SYNC", unrelatedID, usageID).Error; err != nil {
+			t.Errorf("killing the test's inserts: %v", err)
+		}
+		finished := make(chan struct{})
+		go func() { inserts.Wait(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(10 * time.Second):
+			t.Error("an insert of the test never finished")
+		}
+	})
+	run := func(queryID, query string) <-chan error {
+		done := make(chan error, 1)
+		inserts.Add(1)
+		go func() {
+			defer inserts.Done()
+			done <- ch.db.WithContext(clickhouse.Context(insertCtx, clickhouse.WithQueryID(queryID))).Exec(query).Error
+		}()
+		return done
+	}
+	// Each insert sleeps on every row for longer than the test runs, so it ends only when the test kills it or
+	// cancels insertCtx. The test holds both and releases the insert into logs itself.
+	unrelated := run(unrelatedID, "INSERT INTO logs_archive_cut_test SELECT number FROM numbers(120) WHERE sleepEachRow(0.5) != 0 SETTINGS max_block_size = 1")
+	usage := run(usageID, fmt.Sprintf("INSERT INTO `%s`.`logs` (id) SELECT toString(number) FROM numbers(120) WHERE sleepEachRow(0.5) != 0 SETTINGS max_block_size = 1", database))
+	require.Eventually(t, func() bool {
+		var running int64
+		err := ch.db.Raw("SELECT count() FROM system.processes WHERE query_id IN (?, ?)", unrelatedID, usageID).Scan(&running).Error
+		return err == nil && running == 2
+	}, 5*time.Second, 20*time.Millisecond, "both inserts start")
+
+	cut, err := ch.GetUsageCut(context.Background())
+	require.NoError(t, err)
+	require.Len(t, cut.writers, 1, "only the insert into logs holds the cut")
+	waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	waited := make(chan error, 1)
+	go func() { waited <- ch.WaitUsageCut(waitCtx, cut) }()
+
+	// While the test holds the insert into logs, the wait holds too.
+	select {
+	case err := <-waited:
+		t.Fatalf("the cut stopped waiting while the insert into logs ran (err %v)", err)
+	case <-time.After(time.Second):
+	}
+
+	// Releasing the insert into logs ends the wait, while the unrelated insert is still held.
+	require.NoError(t, ch.db.Exec("KILL QUERY WHERE query_id = ? SYNC", cut.writers[0]).Error)
+	select {
+	case err := <-waited:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cut kept waiting after the insert into logs ended")
+	}
+	select {
+	case <-usage:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the killed insert into logs never returned")
+	}
+	select {
+	case err := <-unrelated:
+		t.Fatalf("the unrelated insert ended before the test released it (err %v)", err)
+	default:
+	}
+}
+
+// TestClickHouseUpdateKeepsTheRowNumber checks that completing a processing row through the store keeps its
+// number. An update re-inserts the row, and a re-insert that dropped the number would give it a new one above
+// the cut, so the next catch-up would count the final row once at that number and again through its pending id.
+func TestClickHouseUpdateKeepsTheRowNumber(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
+	ClickHouseLateWindow, ClickHouseMaxClockSkew = 0, 0
+	t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	zero := 0.0
+	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "completes", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
+		Status: "processing", Cost: &zero, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
+	number := func() int64 {
+		t.Helper()
+		var n *int64
+		require.NoError(t, ch.db.Raw("SELECT inc_number FROM logs FINAL WHERE id = 'completes'").Scan(&n).Error)
+		require.NotNil(t, n)
+		return *n
+	}
+	created := number()
+
+	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	_, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	requireTotals(t, totals, 0, 0, 0, "the processing row is set aside")
+
+	cost := 2.0
+	require.NoError(t, ch.Update(ctx, "completes", &Log{Status: "success", Cost: &cost, TotalTokens: 10}))
+	require.Equal(t, created, number(), "the update keeps the number the row was created with")
+
+	_, err = totals.CatchUp(ctx)
+	require.NoError(t, err)
+	requireTotals(t, totals, 2, 10, 1, "the completed row counts once")
 }

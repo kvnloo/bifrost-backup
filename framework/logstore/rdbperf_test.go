@@ -315,6 +315,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		if err := store.Create(ctx, entry); err != nil {
 			t.Fatalf("Create(%s) error = %v", entry.ID, err)
 		}
+		setTestIncNumber(t, store, entry)
 	}
 
 	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base})
@@ -361,6 +362,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 	if err := store.Create(ctx, lateEntry); err != nil {
 		t.Fatalf("Create(%s) error = %v", lateEntry.ID, err)
 	}
+	setTestIncNumber(t, store, lateEntry)
 
 	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor)
 	if err != nil {
@@ -804,5 +806,17 @@ func BenchmarkLogListSelectColumns(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		store.listSelectColumns()
+	}
+}
+
+// setTestIncNumber writes the insert-order number a test gave a row. The store never writes inc_number, which
+// the database assigns, so a test that picks the numbers sets them with SQL after the insert.
+func setTestIncNumber(t *testing.T, store *RDBLogStore, entry *Log) {
+	t.Helper()
+	if entry.IncNumber == nil {
+		return
+	}
+	if err := store.db.Exec("UPDATE logs SET inc_number = ? WHERE id = ?", *entry.IncNumber, entry.ID).Error; err != nil {
+		t.Fatalf("setting inc_number of %s: %v", entry.ID, err)
 	}
 }

@@ -1048,9 +1048,6 @@ func (s *RDBLogStore) Create(ctx context.Context, entry *Log) error {
 		return fmt.Errorf("log entry is nil")
 	}
 	db := s.db.WithContext(ctx)
-	if s.db.Dialector.Name() == "postgres" {
-		db = db.Omit("inc_number")
-	}
 	return db.Create(entry).Error
 }
 
@@ -1061,9 +1058,6 @@ func (s *RDBLogStore) CreateIfNotExists(ctx context.Context, entry *Log) error {
 		return fmt.Errorf("log entry is nil")
 	}
 	db := s.db.WithContext(ctx)
-	if s.db.Dialector.Name() == "postgres" {
-		db = db.Omit("inc_number")
-	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
 		DoNothing: true,
@@ -1096,9 +1090,6 @@ func (s *RDBLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*Log
 		return nil
 	}
 	db := s.db.WithContext(ctx)
-	if s.db.Dialector.Name() == "postgres" {
-		db = db.Omit("inc_number")
-	}
 	batchSize, _ := insertBatchSize(s.db, &Log{})
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
@@ -1221,6 +1212,15 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		Where("status = ?", "success")
 	orderBy := "timestamp ASC, id ASC"
 	clickhouse := s.db.Dialector.Name() == "clickhouse"
+	if clickhouse {
+		// inc_number on ClickHouse is a snowflake taken when the insert block is built, so a row with a lower
+		// number can become visible after one with a higher number, on another replica most of all. Rows
+		// numbered within the last ClickHouseLateWindow, widened by ClickHouseMaxClockSkew like the late sweep
+		// (see lateSpan), are left for a later scan, so the cursor does not pass a row that is still being
+		// inserted. The scan runs in the background, so the wait costs nothing.
+		// A row with no number (written before the column existed) is old, so it is never held back.
+		query = query.Where("(ifNull(inc_number, -1) = -1 OR inc_number <= toInt64(generateSnowflakeID()) - ?)", lateSpan())
+	}
 	if cursor.IncNumber != nil {
 		query = query.Where("inc_number > ?", *cursor.IncNumber)
 		orderBy = "inc_number ASC"
@@ -1229,8 +1229,6 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		// (toDateTime('...')), which would rewind the cursor to the start of its
 		// second and re-aggregate rows already counted on the previous scan.
 		// Bind epoch millis instead; DateTime64(3) storage makes this exact.
-		// inc_number stays NULL on ClickHouse (no DB-assigned autoincrement), so
-		// this cursor form is the steady state, not just the first scan.
 		tsMs := cursor.Timestamp.UnixMilli()
 		if cursor.LogID != "" {
 			query = query.Where("timestamp > fromUnixTimestamp64Milli(?) OR (timestamp = fromUnixTimestamp64Milli(?) AND id > ?)", tsMs, tsMs, cursor.LogID)
@@ -5372,7 +5370,9 @@ func (s *RDBLogStore) ListUserAgentMappings(ctx context.Context, activeOnly bool
 
 // metadataSystemKeys are metadata keys added by the system that should be excluded from filter data.
 var metadataSystemKeys = map[string]struct{}{
-	"isAsyncRequest": {},
+	"isAsyncRequest":     {},
+	MetadataSkipRequests: {},
+	MetadataSkipTokens:   {},
 }
 
 // isMetadataSystemKey reports whether a metadata key is the system's rather than the caller's, and
@@ -5657,6 +5657,48 @@ func raiseRetentionStatementTimeout(tx *gorm.DB) error {
 	return tx.Exec(`SELECT set_config('statement_timeout', ?, true)
 		WHERE current_setting('statement_timeout')::interval > interval '0'
 		AND current_setting('statement_timeout')::interval < ?::interval`, retentionStatementTimeout, retentionStatementTimeout).Error
+}
+
+// matViewCancelAfter is how long PauseMatViews lets a running refresh pass finish before it cancels it.
+const matViewCancelAfter = 5 * time.Second
+
+// PauseMatViews stops every replica from starting a materialized-view refresh pass until the returned
+// function is called, and cancels a pass that is already running after a few seconds. A cancelled
+// REFRESH ... CONCURRENTLY rolls back and the view keeps its previous contents. When the pause did cancel a
+// pass, the release starts one refresh in the background, since the next scheduled one may be hours away;
+// when it cancelled nothing, release only lifts the pause. It never fails the caller: when the pause cannot
+// be taken it logs and returns a function that does nothing. Stores without materialized views pause
+// nothing.
+func (s *RDBLogStore) PauseMatViews(ctx context.Context) (release func()) {
+	var cancelled atomic.Bool
+	unpause := PauseMatViewsForMigrations(ctx, s.db, s.logger, MatViewPauseOptions{CancelAfter: matViewCancelAfter, OnCancel: func() { cancelled.Store(true) }})
+	return func() {
+		unpause()
+		if cancelled.Load() {
+			s.refreshMatViewsOnce()
+		}
+	}
+}
+
+// matViewRekickGap is how recently a view must have been refreshed, by any replica, for refreshMatViewsOnce
+// to leave it alone. A pass that was cancelled did not record its view, so that view is refreshed.
+const matViewRekickGap = time.Minute
+
+// refreshMatViewsOnce runs one refresh pass in the background, bounded like a scheduled one.
+func (s *RDBLogStore) refreshMatViewsOnce() {
+	if s.matViewMaintenanceDisabled {
+		return
+	}
+	s.goMaintenance(func() {
+		ctx, cancel := s.maintenanceContext(), context.CancelFunc(func() {})
+		if s.matViewRefreshTimeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, s.matViewRefreshTimeout)
+		}
+		defer cancel()
+		if err := refreshMatViewsLimited(ctx, s.db, matViewRekickGap, s.matViewLimits); err != nil && s.logger != nil {
+			s.logger.Warn(fmt.Sprintf("logstore: refreshing the materialized views after a pause cancelled a pass failed: %s", err))
+		}
+	})
 }
 
 // RetentionInterval is hourly on Postgres, where the advisory lock makes idle replicas' ticks one cheap probe.
@@ -6575,7 +6617,8 @@ func (s *RDBLogStore) DeleteAgentLogs(ctx context.Context, ids []string) error {
 
 // CreateMCPToolLog inserts a new MCP tool log entry into the database.
 func (s *RDBLogStore) CreateMCPToolLog(ctx context.Context, entry *MCPToolLog) error {
-	return s.db.WithContext(ctx).Create(entry).Error
+	db := s.db.WithContext(ctx)
+	return db.Create(entry).Error
 }
 
 // BatchCreateMCPToolLogsIfNotExists inserts multiple MCP tool log entries in a single transaction.
@@ -6586,7 +6629,8 @@ func (s *RDBLogStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Context, ent
 		return nil
 	}
 	batchSize, _ := insertBatchSize(s.db, &MCPToolLog{})
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
+	db := s.db.WithContext(ctx)
+	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
 		DoNothing: true,
 	}).CreateInBatches(&entries, batchSize).Error
