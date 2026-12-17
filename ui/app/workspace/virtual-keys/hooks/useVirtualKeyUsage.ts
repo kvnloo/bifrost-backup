@@ -69,6 +69,7 @@ export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	const { data: userAPsData } = useGetUserAccessProfilesQuery(managingUserId ?? "", {
 		skip: !shouldFetchUserAPs,
 		pollingInterval: shouldFetchUserAPs ? 5000 : 0,
+		skipPollingIfUnfocused: true,
 	});
 	const userAPs = userAPsData?.access_profiles ?? [];
 
