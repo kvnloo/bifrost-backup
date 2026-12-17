@@ -16,6 +16,42 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// TestBroadcastMarshaledMessageToSkipsRejectedClients checks that a client the filter rejects receives nothing,
+// while an accepted one receives the message: the rejected client's next message is a later broadcast to all.
+func TestBroadcastMarshaledMessageToSkipsRejectedClients(t *testing.T) {
+	h, addr, stop := startWebSocketTestServer(t)
+	defer stop()
+
+	allowed := dialWebSocket(t, addr)
+	defer allowed.Close()
+	waitForClientCount(t, h, 1)
+	allowedServerClient := snapshotClients(h)[0]
+	rejected := dialWebSocket(t, addr)
+	defer rejected.Close()
+	waitForClientCount(t, h, 2)
+
+	h.BroadcastMarshaledMessageTo([]byte(`{"type":"private"}`), func(client *WebSocketClient) bool {
+		return client == allowedServerClient
+	})
+	h.BroadcastMarshaledMessage([]byte(`{"type":"public"}`))
+
+	for _, c := range []struct {
+		conn *websocket.Conn
+		want string
+	}{{allowed, `{"type":"private"}`}, {rejected, `{"type":"public"}`}} {
+		if err := c.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := c.conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		if string(payload) != c.want {
+			t.Fatalf("first message = %s, want %s", payload, c.want)
+		}
+	}
+}
+
 // panicWatchLogger counts broadcast errors that carry a recovered panic.
 //
 // sendMessageSafely converts panics into errors, so a panic inside the websocket
