@@ -3995,3 +3995,38 @@ func TestDeleteConfigRacingSeedKeepsPairs(t *testing.T) {
 		}
 	}
 }
+
+// TestRangeOwnersVisitsTheStoredEntities checks that RangeOwners hands over the stored pointers, not
+// copies, so a walk over the configuration does not duplicate it. A virtual key in its rotation grace
+// period is reachable under two values but is visited once, and a model config indexed under two keys is
+// visited once per key.
+func TestRangeOwnersVisitsTheStoredEntities(t *testing.T) {
+	gs := &LocalGovernanceStore{}
+	team := &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}
+	customer := &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "key", Value: *schemas.NewSecretVar("sk-bf-new")}
+	expires := time.Now().Add(time.Hour)
+	vk.PreviousValue = *schemas.NewSecretVar("sk-bf-old")
+	vk.PreviousValueExpiresAt = &expires
+	provider := &configstoreTables.TableProvider{Name: "openai"}
+	modelConfig := &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o"}
+	gs.teams.Store(team.ID, team)
+	gs.customers.Store(customer.ID, customer)
+	gs.storeVirtualKey("sk-bf-new", vk)
+	gs.providers.Store(provider.Name, provider)
+	gs.modelConfigs.Store("gpt-4o", modelConfig)
+	gs.modelConfigs.Store("gpt-4o:openai", modelConfig)
+	_, underOld := gs.virtualKeys.Load("sk-bf-old")
+	require.True(t, underOld, "the fixture needs the key reachable under its previous value")
+
+	// Interface keys holding pointers compare by address, so a copy with equal contents is not found.
+	visits := map[any]int{}
+	gs.RangeOwners(func(owner any) { visits[owner]++ })
+
+	require.Len(t, visits, 5)
+	require.Equal(t, 1, visits[team], "team was not visited once as the stored pointer")
+	require.Equal(t, 1, visits[customer], "customer was not visited once as the stored pointer")
+	require.Equal(t, 1, visits[vk], "a rotating virtual key was not visited once as the stored pointer")
+	require.Equal(t, 1, visits[provider], "provider was not visited once as the stored pointer")
+	require.Equal(t, 2, visits[modelConfig], "a model config was not visited once per key as the stored pointer")
+}
