@@ -54,6 +54,18 @@ test("a model that is not a string is an unknown model and the fixture keeps ser
   assert.equal(ok.status, 200, "a valid request after the malformed ones");
 });
 
+// upstream-malformed-json answers with a body that is not JSON, streamed or not, and the fixture keeps serving.
+test("upstream-malformed-json answers its body on a streamed request and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const streamed = await post({ model: "upstream-malformed-json", stream: true, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(streamed.status, 200);
+  assert.match(await streamed.text(), /malformed-payload-marker not json/);
+  const unary = await post({ model: "upstream-malformed-json", messages: [{ role: "user", content: "hi" }] });
+  assert.match(await unary.text(), /malformed-payload-marker not json/);
+  const ok = await post({ model: "upstream-ok", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(ok.status, 200, "a valid request after the streamed malformed one");
+});
+
 test("filtered Live create checks accounting events and unchanged command permissions", async (t) => {
   const post = await startFixture(t);
   const top = ["session.started", "session.updated", "session.closed", "session.usage.updated", "session.delegation.created", "session.input_transcript.delta", "session.output_transcript.delta", "error"];

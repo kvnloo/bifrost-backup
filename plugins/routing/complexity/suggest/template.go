@@ -119,17 +119,31 @@ func pastedFrom(phrase, template string, reps []Member) bool {
 	return false
 }
 
+// pastedFromShown is pastedFrom for every request shown so far: shown starts with
+// the reps representatives of the first prompt, then holds the requests coverage
+// retries quoted. A phrase is refused when it copies one request's own material
+// among the representatives or among everything shown, so a later request that
+// shares a copied run never makes a refused phrase acceptable.
+func pastedFromShown(phrase, template string, shown []Member, reps int) bool {
+	reps = min(reps, len(shown))
+	if pastedFrom(phrase, template, shown[:reps]) {
+		return true
+	}
+	return len(shown) > reps && pastedFrom(phrase, template, shown)
+}
+
 // templateNote tells the LLM which part of the requests is fixed.
 func templateNote(template string) string {
 	return "These requests share a fixed template that starts: \"" + template + "\". Write the phrases from the template's fixed wording and what it asks for; do not copy the parts that change from one request to the next."
 }
 
-// withoutPasted moves phrases that copy one request's own material from kept
-// to leaked, so they get the same feedback and fallback as any other leak.
-func withoutPasted(kept, leaked []string, template string, reps []Member) ([]string, []string) {
+// withoutPasted moves phrases that copy one request's own material (see
+// pastedFromShown) from kept to leaked, so they get the same feedback and fallback
+// as any other leak.
+func withoutPasted(kept, leaked []string, template string, shown []Member, reps int) ([]string, []string) {
 	out := kept[:0:0]
 	for _, p := range kept {
-		if pastedFrom(p, template, reps) {
+		if pastedFromShown(p, template, shown, reps) {
 			leaked = append(leaked, p)
 			continue
 		}
