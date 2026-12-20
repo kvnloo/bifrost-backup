@@ -15,6 +15,7 @@
 #   BIFROST_NAME_PREFIX        Resource name prefix and DNS label (default: bifrost-<4 random hex>)
 #   BIFROST_IMAGE_REPOSITORY   Image repository               (default: maximhq/bifrost)
 #   BIFROST_IMAGE_TAG          Image tag                      (default: deploy/image-tag for maximhq/bifrost, else latest)
+#   BIFROST_IMAGE_DIGEST       Image digest (sha256:<64 hex>); pins the image and wins over the tag
 #   BIFROST_AUTO_APPROVE=1     Skip the terraform apply confirmation
 # =============================================================================
 set -euo pipefail
@@ -79,6 +80,30 @@ else
     echo "Warning: could not read the Terraform state (terraform state pull failed), so this may be a deployed stack; using latest instead of the release tag in deploy/image-tag. Set BIFROST_IMAGE_TAG to choose the tag." >&2
   fi
 fi
+# BIFROST_IMAGE_DIGEST pins the image by digest; the modules then use
+# <repository>@<digest> and ignore the tag. It is written to a new
+# terraform.tfvars only, like the other overrides.
+IMAGE_DIGEST="${BIFROST_IMAGE_DIGEST:-}"
+if [ -n "$IMAGE_DIGEST" ] && ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  die "BIFROST_IMAGE_DIGEST must be sha256: followed by 64 lowercase hex characters."
+fi
+
+# tfvar_value_ok <name> <value> <pattern>: refuses a value that does not match
+# <pattern> before it is written between quotes into terraform.tfvars, so a
+# quote, backslash or newline cannot add or change another setting there.
+NAME_PREFIX_PATTERN='^[A-Za-z0-9][A-Za-z0-9-]*$'
+REGION_PATTERN='^[A-Za-z0-9][A-Za-z0-9 _-]*$'
+REPOSITORY_PATTERN='^([A-Za-z0-9.-]+(:[0-9]+)?/)?[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$'
+PROJECT_ID_PATTERN='^([a-z0-9.-]+:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$'
+IMAGE_TAG_PATTERN='^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$'
+tfvar_value_ok() {
+  [[ "$2" =~ $3 ]] || die "$1 must match $3, got $(printf %q "$2")."
+}
+IMAGE_REF="$IMAGE_REPOSITORY:$IMAGE_TAG"
+# Terraform falls back to TF_VAR_image_digest when terraform.tfvars sets no
+# digest, so the display does too; only BIFROST_IMAGE_DIGEST is ever written.
+DISPLAY_DIGEST="${IMAGE_DIGEST:-${TF_VAR_image_digest:-}}"
+[ -z "$DISPLAY_DIGEST" ] || IMAGE_REF="$IMAGE_REPOSITORY@$DISPLAY_DIGEST"
 
 log "Registering resource providers (no-op when already registered)"
 for ns in Microsoft.ContainerInstance Microsoft.DBforPostgreSQL Microsoft.KeyVault Microsoft.ManagedIdentity Microsoft.Network; do
@@ -98,6 +123,7 @@ if [ -f terraform.tfvars ]; then
   _saved_region=$(sed -n 's/^[[:space:]]*region[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' terraform.tfvars | head -n1)
   [ -n "$_saved_repo" ]    && IMAGE_REPOSITORY="$_saved_repo"
   [ -n "$_saved_tag" ]     && IMAGE_TAG="$_saved_tag"
+  IMAGE_DIGEST=$(sed -n 's/^[[:space:]]*image_digest[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' terraform.tfvars | head -n1)
   [ -n "$_saved_region" ]  && LOCATION="$_saved_region"
   # The file records the subscription the stack was created in: the local state
   # belongs to it, and applying with another subscription would recreate the
@@ -141,6 +167,10 @@ except Exception:
       die "$EXAMPLE_DIR/terraform.tfstate exists but terraform.tfvars is missing. The stack was likely deployed without this script. Recreate terraform.tfvars from the deployed values to avoid renaming name-prefixed resources."
     fi
   fi
+  tfvar_value_ok name_prefix "$NAME_PREFIX" "$NAME_PREFIX_PATTERN"
+  tfvar_value_ok region "$LOCATION" "$REGION_PATTERN"
+  tfvar_value_ok image_repository "$IMAGE_REPOSITORY" "$REPOSITORY_PATTERN"
+  tfvar_value_ok image_tag "$IMAGE_TAG" "$IMAGE_TAG_PATTERN"
   cat > terraform.tfvars <<TFVARS
 # Written by deploy/azure/deploy.sh. Edit and rerun 'terraform apply' to change the stack.
 # deployed_to_subscription = "$SUBSCRIPTION_ID"
@@ -149,13 +179,19 @@ name_prefix      = "$NAME_PREFIX"
 image_repository = "$IMAGE_REPOSITORY"
 image_tag        = "$IMAGE_TAG"
 TFVARS
+  [ -z "$IMAGE_DIGEST" ] || printf 'image_digest     = "%s"\n' "$IMAGE_DIGEST" >> terraform.tfvars
 fi
 
+IMAGE_REF="$IMAGE_REPOSITORY:$IMAGE_TAG"
+# Terraform falls back to TF_VAR_image_digest when terraform.tfvars sets no
+# digest, so the display does too; only BIFROST_IMAGE_DIGEST is ever written.
+DISPLAY_DIGEST="${IMAGE_DIGEST:-${TF_VAR_image_digest:-}}"
+[ -z "$DISPLAY_DIGEST" ] || IMAGE_REF="$IMAGE_REPOSITORY@$DISPLAY_DIGEST"
 log "Deployment settings"
 cat <<SETTINGS
 Location:         $LOCATION
 Name prefix:      $NAME_PREFIX
-Image:            $IMAGE_REPOSITORY:$IMAGE_TAG
+Image:            $IMAGE_REF
 Terraform dir:    $EXAMPLE_DIR
 SETTINGS
 
