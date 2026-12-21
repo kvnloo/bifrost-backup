@@ -404,24 +404,67 @@ func TestResponsesRequestHashIgnoresItemIDs(t *testing.T) {
 		t.Fatal("hash must still change when content differs")
 	}
 
-	// item_reference carries no content; its ID is what it refers to, so it must
-	// keep contributing to the hash.
-	buildRef := func(refID string) *schemas.BifrostRequest {
-		return &schemas.BifrostRequest{
+	// An item sent by ID alone is identified by nothing else, so the ID must keep
+	// contributing to the hash.
+	hashItem := func(item schemas.ResponsesMessage) string {
+		return hash(&schemas.BifrostRequest{
 			RequestType: schemas.ResponsesRequest,
 			ResponsesRequest: &schemas.BifrostResponsesRequest{
 				Provider: schemas.OpenAI,
 				Model:    "gpt-4o-mini",
-				Input: []schemas.ResponsesMessage{
-					{ID: bifrost.Ptr(refID), Type: bifrost.Ptr(schemas.ResponsesMessageTypeItemReference)},
-				},
+				Input:    []schemas.ResponsesMessage{item},
 			},
+		})
+	}
+	for name, item := range map[string]schemas.ResponsesMessage{
+		"item_reference":              {Type: bifrost.Ptr(schemas.ResponsesMessageTypeItemReference)},
+		"reference without a type":    {},
+		"image_generation_call by ID": {Type: bifrost.Ptr(schemas.ResponsesMessageTypeImageGenerationCall)},
+		"reasoning by ID": {
+			Type:               bifrost.Ptr(schemas.ResponsesMessageTypeReasoning),
+			Content:            &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}},
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
+		},
+	} {
+		first, second := item, item
+		first.ID, second.ID = bifrost.Ptr("id_1"), bifrost.Ptr("id_2")
+		if hashItem(first) == hashItem(second) {
+			t.Errorf("%s: hash must differ when the IDs differ", name)
 		}
 	}
-	if hash(buildRef("msg_ref_1")) == hash(buildRef("msg_ref_2")) {
-		t.Fatal("hash must differ for item_reference items that point at different IDs")
-	}
-	if hash(buildRef("msg_ref_1")) != hash(buildRef("msg_ref_1")) {
-		t.Fatal("hash must be stable for the same item_reference ID")
+
+	// Items with neither content nor a call_id are still identified by their payload.
+	for name, build := range map[string]func(payload string) schemas.ResponsesMessage{
+		"encrypted reasoning": func(payload string) schemas.ResponsesMessage {
+			return schemas.ResponsesMessage{
+				Type:               bifrost.Ptr(schemas.ResponsesMessageTypeReasoning),
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: bifrost.Ptr(payload)},
+			}
+		},
+		"reasoning summary": func(payload string) schemas.ResponsesMessage {
+			return schemas.ResponsesMessage{
+				Type: bifrost.Ptr(schemas.ResponsesMessageTypeReasoning),
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{
+					{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: payload},
+				}},
+			}
+		},
+		"code_interpreter_call": func(payload string) schemas.ResponsesMessage {
+			return schemas.ResponsesMessage{
+				Type: bifrost.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{Code: bifrost.Ptr(payload)},
+				},
+			}
+		},
+	} {
+		first, second, other := build("x"), build("x"), build("y")
+		first.ID, second.ID, other.ID = bifrost.Ptr("id_1"), bifrost.Ptr("id_2"), bifrost.Ptr("id_1")
+		if hashItem(first) != hashItem(second) {
+			t.Errorf("%s: hash changed with only the item ID differing", name)
+		}
+		if hashItem(first) == hashItem(other) {
+			t.Errorf("%s: hash must differ when the payload differs", name)
+		}
 	}
 }
