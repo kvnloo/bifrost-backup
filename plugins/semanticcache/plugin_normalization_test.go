@@ -347,124 +347,122 @@ func PtrInt(i int) *int {
 	return &i
 }
 
-// TestResponsesRequestHashIgnoresItemIDs verifies that generated Responses item
-// IDs (fc_/msg_ minted per request by inbound converters such as Anthropic
-// tool_use history) do not change the direct-cache request hash, while real
-// differences (call_id, content) still do.
+// responsesInputHash returns the direct-cache request hash of a Responses request with the given input.
+func responsesInputHash(t *testing.T, input ...schemas.ResponsesMessage) string {
+	t.Helper()
+	plugin := &Plugin{config: &Config{}}
+	hash, err := plugin.generateRequestHash(&schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+			Input:    input,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("generateRequestHash: %v", err)
+	}
+	return hash
+}
+
+// TestResponsesRequestHashIgnoresItemIDs verifies that the item IDs inbound converters
+// mint per request for assistant history do not change the request hash, while a
+// different call_id or content still does.
 func TestResponsesRequestHashIgnoresItemIDs(t *testing.T) {
 	t.Parallel()
-	plugin := &Plugin{config: &Config{}}
 
-	build := func(fcID, msgID, callID, text string) *schemas.BifrostRequest {
-		return &schemas.BifrostRequest{
-			RequestType: schemas.ResponsesRequest,
-			ResponsesRequest: &schemas.BifrostResponsesRequest{
-				Provider: schemas.Anthropic,
-				Model:    "claude-sonnet-4-5",
-				Input: []schemas.ResponsesMessage{
-					{Role: bifrost.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: bifrost.Ptr("go")}},
-					{
-						ID:   bifrost.Ptr(msgID),
-						Type: bifrost.Ptr(schemas.ResponsesMessageTypeMessage),
-						Role: bifrost.Ptr(schemas.ResponsesInputMessageRoleAssistant),
-						Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
-							{Type: schemas.ResponsesOutputMessageContentTypeText, Text: bifrost.Ptr(text)},
-						}},
-					},
-					{
-						ID:   bifrost.Ptr(fcID),
-						Type: bifrost.Ptr(schemas.ResponsesMessageTypeFunctionCall),
-						ResponsesToolMessage: &schemas.ResponsesToolMessage{
-							CallID:    bifrost.Ptr(callID),
-							Name:      bifrost.Ptr("run_query"),
-							Arguments: bifrost.Ptr(`{"q":"x"}`),
-						},
-					},
+	history := func(msgID, fcID, callID, text string) []schemas.ResponsesMessage {
+		return []schemas.ResponsesMessage{
+			{Role: bifrost.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: bifrost.Ptr("go")}},
+			{
+				ID:   bifrost.Ptr(msgID),
+				Type: bifrost.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: bifrost.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeText, Text: bifrost.Ptr(text)},
+				}},
+			},
+			{
+				ID:   bifrost.Ptr(fcID),
+				Type: bifrost.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID:    bifrost.Ptr(callID),
+					Name:      bifrost.Ptr("run_query"),
+					Arguments: bifrost.Ptr(`{"q":"x"}`),
 				},
 			},
 		}
 	}
-	hash := func(req *schemas.BifrostRequest) string {
-		t.Helper()
-		h, err := plugin.generateRequestHash(req, nil)
-		if err != nil {
-			t.Fatalf("generateRequestHash: %v", err)
-		}
-		return h
-	}
 
-	base := hash(build("fc_aaa", "msg_aaa", "toolu_1", "hi"))
-	if got := hash(build("fc_bbb", "msg_bbb", "toolu_1", "hi")); got != base {
-		t.Fatalf("hash changed with only item IDs differing: %s vs %s", base, got)
+	base := responsesInputHash(t, history("msg_1", "fc_1", "toolu_1", "hi")...)
+	if got := responsesInputHash(t, history("msg_2", "fc_2", "toolu_1", "hi")...); got != base {
+		t.Errorf("hash changed with only item IDs differing: %s vs %s", base, got)
 	}
-	if got := hash(build("fc_aaa", "msg_aaa", "toolu_2", "hi")); got == base {
-		t.Fatal("hash must still change when call_id differs")
+	if got := responsesInputHash(t, history("msg_1", "fc_1", "toolu_2", "hi")...); got == base {
+		t.Error("hash must change when call_id differs")
 	}
-	if got := hash(build("fc_aaa", "msg_aaa", "toolu_1", "bye")); got == base {
-		t.Fatal("hash must still change when content differs")
+	if got := responsesInputHash(t, history("msg_1", "fc_1", "toolu_1", "bye")...); got == base {
+		t.Error("hash must change when content differs")
 	}
+}
 
-	// An item sent by ID alone is identified by nothing else, so the ID must keep
-	// contributing to the hash.
-	hashItem := func(item schemas.ResponsesMessage) string {
-		return hash(&schemas.BifrostRequest{
-			RequestType: schemas.ResponsesRequest,
-			ResponsesRequest: &schemas.BifrostResponsesRequest{
-				Provider: schemas.OpenAI,
-				Model:    "gpt-4o-mini",
-				Input:    []schemas.ResponsesMessage{item},
-			},
-		})
+// TestResponsesRequestHashItemIdentity verifies, per item shape, that the ID is hashed
+// only when the item carries nothing else to tell it apart.
+func TestResponsesRequestHashItemIdentity(t *testing.T) {
+	t.Parallel()
+
+	byID := func(id string, itemType *schemas.ResponsesMessageType) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: bifrost.Ptr(id), Type: itemType}
 	}
-	for name, item := range map[string]schemas.ResponsesMessage{
-		"item_reference":              {Type: bifrost.Ptr(schemas.ResponsesMessageTypeItemReference)},
-		"reference without a type":    {},
-		"image_generation_call by ID": {Type: bifrost.Ptr(schemas.ResponsesMessageTypeImageGenerationCall)},
-		"reasoning by ID": {
+	text := func(id, content string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: bifrost.Ptr(id), Content: &schemas.ResponsesMessageContent{ContentStr: bifrost.Ptr(content)}}
+	}
+	reasoning := func(id string, encrypted *string, summary ...schemas.ResponsesReasoningSummary) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:                 bifrost.Ptr(id),
 			Type:               bifrost.Ptr(schemas.ResponsesMessageTypeReasoning),
 			Content:            &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}},
-			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
-		},
-	} {
-		first, second := item, item
-		first.ID, second.ID = bifrost.Ptr("id_1"), bifrost.Ptr("id_2")
-		if hashItem(first) == hashItem(second) {
-			t.Errorf("%s: hash must differ when the IDs differ", name)
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: summary, EncryptedContent: encrypted},
 		}
 	}
+	summary := func(content string) schemas.ResponsesReasoningSummary {
+		return schemas.ResponsesReasoningSummary{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: content}
+	}
+	code := func(id, source string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:   bifrost.Ptr(id),
+			Type: bifrost.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{Code: bifrost.Ptr(source)},
+			},
+		}
+	}
+	reference := bifrost.Ptr(schemas.ResponsesMessageTypeItemReference)
+	image := bifrost.Ptr(schemas.ResponsesMessageTypeImageGenerationCall)
 
-	// Items with neither content nor a call_id are still identified by their payload.
-	for name, build := range map[string]func(payload string) schemas.ResponsesMessage{
-		"encrypted reasoning": func(payload string) schemas.ResponsesMessage {
-			return schemas.ResponsesMessage{
-				Type:               bifrost.Ptr(schemas.ResponsesMessageTypeReasoning),
-				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: bifrost.Ptr(payload)},
+	tests := []struct {
+		name     string
+		a, b     schemas.ResponsesMessage
+		wantSame bool
+	}{
+		{"item_reference with another ID", byID("id_1", reference), byID("id_2", reference), false},
+		{"untyped reference with another ID", byID("id_1", nil), byID("id_2", nil), false},
+		{"image_generation_call with another ID", byID("id_1", image), byID("id_2", image), false},
+		{"empty reasoning with another ID", reasoning("id_1", nil), reasoning("id_2", nil), false},
+		{"text with another ID", text("id_1", "x"), text("id_2", "x"), true},
+		{"text with other content", text("id_1", "x"), text("id_1", "y"), false},
+		{"encrypted reasoning with another ID", reasoning("id_1", bifrost.Ptr("x")), reasoning("id_2", bifrost.Ptr("x")), true},
+		{"encrypted reasoning with other content", reasoning("id_1", bifrost.Ptr("x")), reasoning("id_1", bifrost.Ptr("y")), false},
+		{"reasoning summary with another ID", reasoning("id_1", nil, summary("x")), reasoning("id_2", nil, summary("x")), true},
+		{"reasoning summary with other content", reasoning("id_1", nil, summary("x")), reasoning("id_1", nil, summary("y")), false},
+		{"code_interpreter_call with another ID", code("id_1", "x"), code("id_2", "x"), true},
+		{"code_interpreter_call with other code", code("id_1", "x"), code("id_1", "y"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if same := responsesInputHash(t, tc.a) == responsesInputHash(t, tc.b); same != tc.wantSame {
+				t.Errorf("same hash = %v, want %v", same, tc.wantSame)
 			}
-		},
-		"reasoning summary": func(payload string) schemas.ResponsesMessage {
-			return schemas.ResponsesMessage{
-				Type: bifrost.Ptr(schemas.ResponsesMessageTypeReasoning),
-				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{
-					{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: payload},
-				}},
-			}
-		},
-		"code_interpreter_call": func(payload string) schemas.ResponsesMessage {
-			return schemas.ResponsesMessage{
-				Type: bifrost.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
-				ResponsesToolMessage: &schemas.ResponsesToolMessage{
-					ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{Code: bifrost.Ptr(payload)},
-				},
-			}
-		},
-	} {
-		first, second, other := build("x"), build("x"), build("y")
-		first.ID, second.ID, other.ID = bifrost.Ptr("id_1"), bifrost.Ptr("id_2"), bifrost.Ptr("id_1")
-		if hashItem(first) != hashItem(second) {
-			t.Errorf("%s: hash changed with only the item ID differing", name)
-		}
-		if hashItem(first) == hashItem(other) {
-			t.Errorf("%s: hash must differ when the payload differs", name)
-		}
+		})
 	}
 }

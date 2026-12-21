@@ -957,14 +957,20 @@ func normalizeResponsesMessage(msg schemas.ResponsesMessage) schemas.ResponsesMe
 // that tells it apart from other items. Items sent by ID alone (item_reference, a
 // stored image_generation_call) do not: their ID is what the provider resolves.
 func responsesItemIdentifiedWithoutID(msg schemas.ResponsesMessage) bool {
-	if c := msg.Content; c != nil && (c.ContentStr != nil || len(c.ContentBlocks) > 0) {
+	if content := msg.Content; content != nil && (content.ContentStr != nil || len(content.ContentBlocks) > 0) {
 		return true
 	}
-	if r := msg.ResponsesReasoning; r != nil && (r.EncryptedContent != nil || len(r.Summary) > 0) {
+	if reasoning := msg.ResponsesReasoning; reasoning != nil && (reasoning.EncryptedContent != nil || len(reasoning.Summary) > 0) {
 		return true
 	}
-	t := msg.ResponsesToolMessage
-	return t != nil && (t.CallID != nil || (t.ResponsesCodeInterpreterToolCall != nil && t.ResponsesCodeInterpreterToolCall.Code != nil))
+	tool := msg.ResponsesToolMessage
+	if tool == nil {
+		return false
+	}
+	if tool.CallID != nil {
+		return true
+	}
+	return tool.ResponsesCodeInterpreterToolCall != nil && tool.ResponsesCodeInterpreterToolCall.Code != nil
 }
 
 // extractChatParametersToMetadata extracts Chat API parameters into metadata map.
