@@ -603,9 +603,6 @@ func TestRedisStore_RecoversLostIndexLive(t *testing.T) {
 	assert.True(t, isUnknownIndexError(setup.Store.client.Do(ctx, "FT.INFO", namespace).Err()))
 }
 
-// The scan fallback serves filters on engines that answer only KNN searches
-// (valkey-search 1.0). Filterable TAG values are stored hex-encoded, so the
-// scan must decode them before matching and return them decoded.
 // A namespace's glob characters must not let the hash sweep reach another
 // namespace's keys or miss its own.
 func TestRedisStore_DeleteNamespaceKeysEscapesGlob(t *testing.T) {
@@ -625,6 +622,9 @@ func TestRedisStore_DeleteNamespaceKeysEscapesGlob(t *testing.T) {
 	assert.Equal(t, int64(1), setup.Store.client.Exists(setup.ctx, other).Val())
 }
 
+// The scan fallback serves filters on engines that answer only KNN searches
+// (valkey-search 1.0). Filterable TAG values are stored hex-encoded, so the
+// scan must decode them before matching and return them decoded.
 func TestRedisStore_ScanFallbackMatchesFilterableTags(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping search-server integration test in short mode")
