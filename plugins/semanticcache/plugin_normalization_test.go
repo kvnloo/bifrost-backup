@@ -437,6 +437,11 @@ func TestResponsesRequestHashItemIdentity(t *testing.T) {
 			},
 		}
 	}
+	recovered := func(id string) schemas.ResponsesMessage {
+		msg := text(id, "x")
+		msg.RecoveredID = true
+		return msg
+	}
 	reference := bifrost.Ptr(schemas.ResponsesMessageTypeItemReference)
 	image := bifrost.Ptr(schemas.ResponsesMessageTypeImageGenerationCall)
 
@@ -451,6 +456,7 @@ func TestResponsesRequestHashItemIdentity(t *testing.T) {
 		{"empty reasoning with another ID", reasoning("id_1", nil), reasoning("id_2", nil), false},
 		{"text with another ID", text("id_1", "x"), text("id_2", "x"), true},
 		{"text with other content", text("id_1", "x"), text("id_1", "y"), false},
+		{"recovered ID with the same content", recovered("id_1"), recovered("id_2"), false},
 		{"encrypted reasoning with another ID", reasoning("id_1", bifrost.Ptr("x")), reasoning("id_2", bifrost.Ptr("x")), true},
 		{"encrypted reasoning with other content", reasoning("id_1", bifrost.Ptr("x")), reasoning("id_1", bifrost.Ptr("y")), false},
 		{"reasoning summary with another ID", reasoning("id_1", nil, summary("x")), reasoning("id_2", nil, summary("x")), false},

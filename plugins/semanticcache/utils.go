@@ -925,10 +925,11 @@ func normalizeChatMessage(msg schemas.ChatMessage) schemas.ChatMessage {
 // normalizeResponsesMessage mirrors normalizeChatMessage for the Responses API.
 // The item ID is dropped when the item is identified without it: inbound converters
 // (e.g. Anthropic tool_use / assistant history) mint a fresh random ID per request,
-// so hashing it would make identical requests miss.
+// so hashing it would make identical requests miss. An ID they recovered is the
+// provider's own and the same on every replay, so it stays.
 func normalizeResponsesMessage(msg schemas.ResponsesMessage) schemas.ResponsesMessage {
 	out := msg
-	if responsesItemIdentifiedWithoutID(msg) {
+	if !msg.RecoveredID && responsesItemIdentifiedWithoutID(msg) {
 		out.ID = nil
 	}
 	if msg.Content == nil {
