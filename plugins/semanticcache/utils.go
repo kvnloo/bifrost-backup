@@ -955,12 +955,13 @@ func normalizeResponsesMessage(msg schemas.ResponsesMessage) schemas.ResponsesMe
 
 // responsesItemIdentifiedWithoutID reports whether msg carries a payload or call_id
 // that tells it apart from other items. Items sent by ID alone (item_reference, a
-// stored image_generation_call) do not: their ID is what the provider resolves.
+// stored image_generation_call) do not: their ID is what the provider resolves. Nor
+// does a reasoning summary, which only outlines the reasoning stored under the ID.
 func responsesItemIdentifiedWithoutID(msg schemas.ResponsesMessage) bool {
 	if content := msg.Content; content != nil && (content.ContentStr != nil || len(content.ContentBlocks) > 0) {
 		return true
 	}
-	if reasoning := msg.ResponsesReasoning; reasoning != nil && (reasoning.EncryptedContent != nil || len(reasoning.Summary) > 0) {
+	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil {
 		return true
 	}
 	tool := msg.ResponsesToolMessage

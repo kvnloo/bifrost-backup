@@ -453,7 +453,7 @@ func TestResponsesRequestHashItemIdentity(t *testing.T) {
 		{"text with other content", text("id_1", "x"), text("id_1", "y"), false},
 		{"encrypted reasoning with another ID", reasoning("id_1", bifrost.Ptr("x")), reasoning("id_2", bifrost.Ptr("x")), true},
 		{"encrypted reasoning with other content", reasoning("id_1", bifrost.Ptr("x")), reasoning("id_1", bifrost.Ptr("y")), false},
-		{"reasoning summary with another ID", reasoning("id_1", nil, summary("x")), reasoning("id_2", nil, summary("x")), true},
+		{"reasoning summary with another ID", reasoning("id_1", nil, summary("x")), reasoning("id_2", nil, summary("x")), false},
 		{"reasoning summary with other content", reasoning("id_1", nil, summary("x")), reasoning("id_1", nil, summary("y")), false},
 		{"code_interpreter_call with another ID", code("id_1", "x"), code("id_2", "x"), true},
 		{"code_interpreter_call with other code", code("id_1", "x"), code("id_1", "y"), false},
