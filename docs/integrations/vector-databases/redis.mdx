@@ -263,6 +263,9 @@ If the index itself disappears while Bifrost is running (a Redis restart
 without persistence, `FLUSHALL`, `FT.DROPINDEX`, or a failover that lost it),
 the next search recreates it from the namespace's schema and retries once. The
 recreated index picks up the hashes still stored under the namespace prefix.
+It keeps the dimension Bifrost is running with, so to change the dimension use a
+fresh `vector_store_namespace`, or drop the index only after the plugin is
+disabled or Bifrost is stopped on every replica.
 Several Bifrost replicas creating the same index at startup do not fail each
 other; a replica that loses the race checks the index the winner created, as it
 would any existing index, and refuses one with another dimension.
