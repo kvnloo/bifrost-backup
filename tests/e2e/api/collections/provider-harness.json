@@ -213,6 +213,9 @@
           "    } else if (Array.isArray(j.models)) {",
           "        shape = 'gemini-list-models';",
           "        hasContent = j.models.length >= 0;",
+          "    } else if (typeof j.name === 'string' && j.name.indexOf('models/') === 0 && Array.isArray(j.supportedGenerationMethods)) {",
+          "        shape = 'gemini-model';",
+          "        hasContent = j.name.length > 'models/'.length;",
           "    } else if (Array.isArray(j.files)) {",
           "        shape = 'gemini-list-files';",
           "        hasContent = j.files.length >= 0;",
@@ -19945,6 +19948,154 @@
                   ]
                 }
               }
+            },
+            {
+              "name": "Gemini: list models reports thinking from supports_reasoning (/genai/v1beta/models)",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "x-goog-api-key",
+                    "value": "{{genaiKey}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/genai/v1beta/models",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "genai",
+                    "v1beta",
+                    "models"
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                      "var models = (pm.response.json().models || []);",
+                      "pm.test('returns models', function () { pm.expect(models.length, pm.response.text()).to.be.above(0); });",
+                      "pm.test('every model carries a boolean thinking flag', function () { models.forEach(function (m) { pm.expect(m.thinking, m.name).to.be.a('boolean'); }); });",
+                      "pm.test('at least one reasoning model reports thinking=true', function () { pm.expect(models.some(function (m) { return m.thinking === true; }), JSON.stringify(models.map(function (m) { return [m.name, m.thinking]; }))).to.eql(true); });",
+                      "pm.test('embedding models report thinking=false', function () { models.filter(function (m) { return /embedding/.test(m.name); }).forEach(function (m) { pm.expect(m.thinking, m.name).to.eql(false); }); });",
+                      "pm.test('Gemini own thinking flag wins over the name fallback: gemini-2.5-flash-preview-tts reports thinking=false', function () { var m = models.find(function (x) { return x.name === 'models/gemini-2.5-flash-preview-tts'; }); pm.expect(m, 'models/gemini-2.5-flash-preview-tts missing from list').to.be.an('object'); pm.expect(m.thinking, JSON.stringify(m)).to.eql(false); });"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Gemini: model metadata reports thinking=true for a reasoning model (/genai/v1beta/models/{model})",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "x-goog-api-key",
+                    "value": "{{genaiKey}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/genai/v1beta/models/{{genaiModel}}",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "genai",
+                    "v1beta",
+                    "models",
+                    "{{genaiModel}}"
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                      "var j = pm.response.json();",
+                      "pm.test('names the requested model', function () { pm.expect(j.name, pm.response.text()).to.eql('models/' + pm.collectionVariables.get('genaiModel')); });",
+                      "pm.test('thinking is true', function () { pm.expect(j.thinking, pm.response.text()).to.eql(true); });"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Gemini: /v1/models reports thinking as reasoning.supported from Gemini's own flag",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/models?provider=gemini",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "models"
+                  ],
+                  "query": [
+                    {
+                      "key": "provider",
+                      "value": "gemini"
+                    }
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                      "var data = pm.response.json().data || [];",
+                      "function find(id) { return data.find(function (m) { return m.id === id; }); }",
+                      "pm.test('gemini-2.5-pro reports reasoning.supported=true', function () { var m = find('gemini/gemini-2.5-pro'); pm.expect(m, 'gemini/gemini-2.5-pro missing').to.be.an('object'); pm.expect((m.reasoning || {}).supported, JSON.stringify(m)).to.eql(true); });",
+                      "pm.test('gemini-2.5-flash-preview-tts reports reasoning.supported=false', function () { var m = find('gemini/gemini-2.5-flash-preview-tts'); pm.expect(m, 'gemini/gemini-2.5-flash-preview-tts missing').to.be.an('object'); pm.expect((m.reasoning || {}).supported, JSON.stringify(m)).to.eql(false); });"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Gemini: /openai/v1/models never reports thinking (OpenAI shape)",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/openai/v1/models",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "openai",
+                    "v1",
+                    "models"
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                      "var data = pm.response.json().data || [];",
+                      "pm.test('lists gemini models', function () { pm.expect(data.some(function (m) { return m.id === 'gemini/gemini-2.5-pro'; }), 'gemini/gemini-2.5-pro missing').to.eql(true); });",
+                      "pm.test('no entry carries thinking or reasoning', function () { var leaked = data.filter(function (m) { return Object.prototype.hasOwnProperty.call(m, 'thinking') || Object.prototype.hasOwnProperty.call(m, 'reasoning'); }).map(function (m) { return m.id; }); pm.expect(leaked, leaked.slice(0, 5).join(', ')).to.have.length(0); });"
+                    ]
+                  }
+                }
+              ]
             }
           ]
         },
