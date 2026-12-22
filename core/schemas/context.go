@@ -118,7 +118,8 @@ type BifrostContext struct {
 	trustedValues         map[any]any      // read only by a holder of the key; see SetTrustedValue
 	valuesMu              sync.RWMutex
 	blockRestrictedWrites atomic.Bool
-	grant                 atomic.Pointer[Grant] // what the request has been granted; installed by the transport, root contexts only
+	grant                 atomic.Pointer[Grant]        // what the request has been granted; installed by the transport, root contexts only
+	forward               atomic.Pointer[forwardState] // provider-level header forwarding state; see forwardheaders.go
 
 	// Plugin scoping fields
 	pluginScope   *string                        // Non-nil when this is a scoped plugin context
