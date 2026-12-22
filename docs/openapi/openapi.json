@@ -156930,7 +156930,7 @@
               "use_native_structured_output": {
                 "type": "boolean",
                 "default": false,
-                "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy."
+                "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool, and keep strict on tools. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy."
               },
               "aws_workload_identity": {
                 "type": "object",
@@ -158892,6 +158892,13 @@
             "type": "boolean",
             "default": false,
             "description": "Allow connections to RFC 1918 private IPs (10.x, 172.16.x, 192.168.x). Enable for providers on a k8s pod network, LAN, or private VPC. Loopback addresses (localhost, 127.0.0.1, ::1) remain allowed regardless of this setting. Link-local addresses (169.254.x.x) are always blocked."
+          },
+          "forward_headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Client request headers this provider forwards upstream, by exact name or a prefix ending in `*` (for example `x-team-*`). Names are case-insensitive. A bare `*` is refused with a 400, and so is any entry naming one of a fixed list of credential, gateway and protocol headers (`authorization`, `api-key`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `xi-api-key`, `cookie`, `host`, `content-length`, `content-type`, `content-encoding`, `accept-encoding`, `accept`, `expect`, `range`, `proxy-authorization`, `proxy-authenticate`, `proxy-connection`, `connection`, `keep-alive`, `te`, `trailer`, `transfer-encoding`, `upgrade`) or any `x-bf-*` name. A header that the request's `Connection` header names is not forwarded, even when an entry matches it. For a Bedrock provider, `x-amz-date`, `x-amz-security-token` and `x-amz-content-sha256` are not forwarded, even when listed. Any other header, including a custom credential header, is forwarded when an entry or a wildcard matches it, so list only what the provider should receive. A header the global header denylist names, a header an MCP client names that the list holds only through a prefix, and any header on a raw passthrough route are not forwarded either. A forwarded value overrides a static `extra_headers` value, and per-request extra headers override both. Setting this gives every realtime and WebSocket session of this provider its own upstream connection."
           }
         }
       },

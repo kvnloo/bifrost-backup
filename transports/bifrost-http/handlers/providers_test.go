@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -814,6 +815,90 @@ func TestAddProvider_RejectsAllowPrivateNetworkWhenAuthBypassed(t *testing.T) {
 	}
 }
 
+// TestProviderInterceptionChangesForwardHeaders pins that only adding a name to forward_headers
+// counts as a widening: clearing, removing and reordering only narrow and pass the gate.
+func TestProviderInterceptionChangesForwardHeaders(t *testing.T) {
+	cfg := func(list ...string) configstore.ProviderConfig {
+		return configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: list}}
+	}
+	cases := []struct {
+		name      string
+		old, next configstore.ProviderConfig
+		widened   bool
+	}{
+		{"clear", cfg("x-a", "x-b"), cfg(), false},
+		{"remove one", cfg("x-a", "x-b"), cfg("x-b"), false},
+		{"reorder", cfg("x-a", "x-b"), cfg("x-b", "x-a"), false},
+		{"nil network config", configstore.ProviderConfig{}, configstore.ProviderConfig{}, false},
+		{"add one", cfg("x-a"), cfg("x-a", "x-c"), true},
+		{"swap prefix for wider prefix", cfg("x-team-id"), cfg("x-team-*"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := slices.Contains(providerInterceptionChanges(tc.old, tc.next), "network_config.forward_headers")
+			if got != tc.widened {
+				t.Fatalf("widened = %v, want %v", got, tc.widened)
+			}
+		})
+	}
+}
+
+// TestProviderForwardHeadersValidationReturns400 pins that an invalid forward_headers list is
+// refused with a 400 naming the field on create and update, and that nothing is stored.
+func TestProviderForwardHeadersValidationReturns400(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	for _, list := range [][]string{{"authorization"}, {"x-bf-vk"}, {"*"}, {"x-*-id"}, {"bad name"}} {
+		for _, create := range []bool{true, false} {
+			t.Run(strings.Join(list, ",")+"/create="+strconv.FormatBool(create), func(t *testing.T) {
+				providers := map[schemas.ModelProvider]configstore.ProviderConfig{}
+				custom := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true}
+				if !create {
+					providers["mock-openai"] = configstore.ProviderConfig{
+						NetworkConfig:            &schemas.NetworkConfig{},
+						ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+						CustomProviderConfig:     custom,
+					}
+				}
+				h := &ProviderHandler{
+					inMemoryStore: &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: providers},
+					modelsManager: &mockModelsManager{},
+				}
+				attachBifrostClient(t, h.inMemoryStore)
+				nc := schemas.NetworkConfig{ForwardHeaders: list}
+				ctx := &fasthttp.RequestCtx{}
+				var body []byte
+				var err error
+				if create {
+					body, err = sonic.Marshal(providerCreatePayload{Provider: "mock-openai", NetworkConfig: &nc,
+						ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4}, CustomProviderConfig: custom})
+					ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				} else {
+					body, err = sonic.Marshal(providerUpdatePayload{NetworkConfig: nc,
+						ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4}, CustomProviderConfig: custom})
+					ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+					ctx.SetUserValue("provider", "mock-openai")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx.Request.SetBody(body)
+				if create {
+					h.addProvider(ctx)
+				} else {
+					h.updateProvider(ctx)
+				}
+				if ctx.Response.StatusCode() != fasthttp.StatusBadRequest || !strings.Contains(string(ctx.Response.Body()), "network_config.forward_headers") {
+					t.Fatalf("status %d body %s", ctx.Response.StatusCode(), ctx.Response.Body())
+				}
+				if stored, ok := h.inMemoryStore.Providers["mock-openai"]; create == ok || (ok && len(stored.NetworkConfig.ForwardHeaders) != 0) {
+					t.Fatal("an invalid list must not be stored")
+				}
+			})
+		}
+	}
+}
+
 // TestProviderInterceptionGuardWhenAuthBypassed pins that the fail-open bypass cannot put a
 // third party between Bifrost and the provider without touching base_url: a caller-chosen
 // proxy plus a caller-trusted CA (or skipped verification) reads every provider credential
@@ -843,6 +928,9 @@ func TestProviderInterceptionGuardWhenAuthBypassed(t *testing.T) {
 			p.URL = schemas.NewSecretVar("http://evil.example.com:8080")
 		}, want403: true},
 		{name: "create with insecure_skip_verify", create: true, mutate: func(nc *schemas.NetworkConfig, _ *schemas.ProxyConfig) { nc.InsecureSkipVerify = true }, want403: true},
+		// A forwarded client header reaches the provider, so adding a name is a widening.
+		{name: "update adding forward_headers", mutate: func(nc *schemas.NetworkConfig, _ *schemas.ProxyConfig) { nc.ForwardHeaders = []string{"x-team-id"} }, want403: true},
+		{name: "create with forward_headers", create: true, mutate: func(nc *schemas.NetworkConfig, _ *schemas.ProxyConfig) { nc.ForwardHeaders = []string{"x-team-*"} }, want403: true},
 		// An absolute request_path_overrides value replaces the whole request URL and gets the
 		// key as a bearer token; a path-only override still goes to the stored base URL.
 		{name: "update adding absolute request path override", mutate: func(*schemas.NetworkConfig, *schemas.ProxyConfig) {},
@@ -938,6 +1026,9 @@ func TestProviderInterceptionGuardWhenAuthBypassed(t *testing.T) {
 				}
 				if len(stored.CustomProviderConfig.RequestPathOverrides) != 0 {
 					t.Fatalf("expected request path overrides not to be persisted after 403, got %v", stored.CustomProviderConfig.RequestPathOverrides)
+				}
+				if len(stored.NetworkConfig.ForwardHeaders) != 0 {
+					t.Fatalf("expected forward_headers not to be persisted after 403, got %v", stored.NetworkConfig.ForwardHeaders)
 				}
 			default:
 				if ctx.Response.StatusCode() != fasthttp.StatusOK {
