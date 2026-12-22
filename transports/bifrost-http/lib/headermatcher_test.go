@@ -1,9 +1,18 @@
 package lib
 
 import (
+	"context"
+	"errors"
+	"iter"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 )
 
@@ -317,4 +326,193 @@ func nonEmpty(list []string) []string {
 		}
 	}
 	return out
+}
+
+// headerSeq yields name/value pairs in order, the shape fasthttp's Header.All returns.
+func headerSeq(pairs ...string) iter.Seq2[[]byte, []byte] {
+	raw := make([][]byte, len(pairs))
+	for i, p := range pairs {
+		raw[i] = []byte(p)
+	}
+	return func(yield func([]byte, []byte) bool) {
+		for i := 0; i+1 < len(raw); i += 2 {
+			if !yield(raw[i], raw[i+1]) {
+				return
+			}
+		}
+	}
+}
+
+// TestCaptureForwardCandidates pins what capture keeps: matched names with every value in order,
+// never a refused name (even behind a wildcard), a globally denied name, a Connection-nominated
+// name, or an MCP-named header that no list names exactly.
+// TestForwardCaptureFinishLeavesUnchangedEntriesAlone pins that Connection nominations are
+// applied without rebuilding the set: a nomination that names no candidate returns the captured
+// set itself, and a real one keeps the surviving entries' value slices and exact-only marks.
+func TestForwardCaptureFinishLeavesUnchangedEntriesAlone(t *testing.T) {
+	m := NewProviderForwardMatcher([]string{"x-team-*", "x-hop", "x-mcp"})
+	fc := newForwardCapture(m, nil, schemas.WhiteList{"x-mcp"})
+	fc.observe("x-team-id", []byte("t1"))
+	fc.observe("x-mcp", []byte("e"))
+	fc.observe("connection", []byte("keep-alive, x-other"))
+	captured := fc.candidates
+	if got := fc.finish(); got != captured {
+		t.Fatal("a nomination that names no candidate must return the captured set as is")
+	}
+	fc.observe("x-hop", []byte("h"))
+	fc.observe("connection", []byte("X-Hop"))
+	got := fc.finish()
+	if strings.Join(got.Names(), ",") != "x-team-id,x-mcp" || !got.IsExactOnly("x-mcp") {
+		t.Fatalf("names %v, exact-only kept %v", got.Names(), got.IsExactOnly("x-mcp"))
+	}
+	if &got.Values("x-team-id")[0] != &captured.Values("x-team-id")[0] {
+		t.Fatal("a surviving entry must keep its value slice")
+	}
+}
+
+func TestCaptureForwardCandidates(t *testing.T) {
+	if CaptureForwardCandidates(nil, nil, nil, headerSeq("X-Team-Id", "t1")) != nil {
+		t.Fatal("no capture matcher: nothing is captured")
+	}
+	m := NewProviderForwardMatcher([]string{"x-team-*", "auth*", "x-hop", "x-mcp-exact", "x-mcp-*", "x-denied"})
+	global := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Denylist: []string{"x-denied"}})
+	c := CaptureForwardCandidates(m, global, schemas.WhiteList{"x-mcp-exact", "x-mcp-wild"}, headerSeq(
+		"X-Team-Id", "t1",
+		"Authorization", "Bearer client",
+		"X-Team-Id", "t2",
+		"Connection", "keep-alive, X-Hop",
+		"X-Hop", "h",
+		"X-Denied", "d",
+		"X-Mcp-Exact", "e",
+		"X-Mcp-Wild", "w",
+		"X-Unlisted", "u",
+	))
+	if got := strings.Join(c.Names(), ","); got != "x-team-id,x-mcp-exact" {
+		t.Fatalf("names %q", got)
+	}
+	if got := strings.Join(c.Values("x-team-id"), ","); got != "t1,t2" {
+		t.Fatalf("values %q", got)
+	}
+	wild, err := schemas.NewForwardHeaderMatcher([]string{"x-mcp-*"}, schemas.OpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wild.Select(c).Has("x-mcp-exact") {
+		t.Fatal("an MCP-named header is forwarded only by an exact entry")
+	}
+	if CaptureForwardCandidates(m, nil, nil, headerSeq("X-Unlisted", "u")) != nil {
+		t.Fatal("no match: nil candidates")
+	}
+}
+
+// TestRebuildProviderForwardMatcher pins the capture matcher across add, update and remove, and
+// that it is nil when no provider has a list.
+func TestRebuildProviderForwardMatcher(t *testing.T) {
+	c := &Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{}}
+	c.RebuildProviderForwardMatcher()
+	if c.GetProviderForwardMatcher() != nil {
+		t.Fatal("no list anywhere: nil matcher")
+	}
+	c.Providers["a"] = configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"X-Team-Id"}}}
+	c.Providers["b"] = configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"*"}}}
+	c.RebuildProviderForwardMatcher()
+	if m := c.GetProviderForwardMatcher(); m == nil || !m.union.Matches("x-team-id") || m.union.MatchesAll() {
+		t.Fatal("valid lists are compiled and an invalid one is skipped")
+	}
+	c.Providers["a"] = configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-org-*"}}}
+	c.RebuildProviderForwardMatcher()
+	if m := c.GetProviderForwardMatcher(); m.union.Matches("x-team-id") || !m.union.Matches("x-org-unit") {
+		t.Fatal("an update replaces the union")
+	}
+	delete(c.Providers, "a")
+	c.RebuildProviderForwardMatcher()
+	if c.GetProviderForwardMatcher() != nil {
+		t.Fatal("removing the last list turns capture off")
+	}
+}
+
+// BenchmarkCaptureForwardCandidates measures capture off, with no match, with a match, with many
+// prefixes and with repeated values, over a typical set of request headers.
+func BenchmarkCaptureForwardCandidates(b *testing.B) {
+	base := []string{"Content-Type", "application/json", "Accept", "*/*", "User-Agent", "sdk/1.0",
+		"Authorization", "Bearer sk-bf-x", "X-Request-Id", "r1", "Accept-Encoding", "gzip"}
+	many := []string{"x-team-id"}
+	for i := 0; i < 200; i++ {
+		many = append(many, "x-p"+strconv.Itoa(i)+"-*")
+	}
+	cases := []struct {
+		name    string
+		m       *ProviderForwardMatcher
+		headers []string
+	}{
+		{"off", nil, base},
+		{"no_match", NewProviderForwardMatcher([]string{"x-team-id"}), base},
+		{"match", NewProviderForwardMatcher([]string{"x-team-id"}), append(slices.Clone(base), "X-Team-Id", "t1")},
+		{"many_prefixes", NewProviderForwardMatcher(many), append(slices.Clone(base), "X-Team-Id", "t1")},
+		{"repeated_values", NewProviderForwardMatcher([]string{"x-team-id"}), append(slices.Clone(base), "X-Team-Id", "t1", "X-Team-Id", "t2", "X-Team-Id", "t3")},
+	}
+	for _, tc := range cases {
+		seq := headerSeq(tc.headers...)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = CaptureForwardCandidates(tc.m, nil, nil, seq)
+			}
+		})
+	}
+}
+
+// rebuildInUpdateAccount wraps the gateway account so that, once armed, the core update's config
+// read first rebuilds the capture matcher (what a concurrent reload of another provider does in
+// that window) and then fails, leaving the previous provider active.
+type rebuildInUpdateAccount struct {
+	schemas.Account
+	config *Config
+	armed  atomic.Bool
+}
+
+// GetConfigForProvider rebuilds the capture matcher and fails while armed.
+func (a *rebuildInUpdateAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	if a.armed.Load() {
+		a.config.RebuildProviderForwardMatcher()
+		return nil, errors.New("update refused")
+	}
+	return a.Account.GetConfigForProvider(provider)
+}
+
+// TestUpdateProviderConfigRebuildsCaptureAfterAFailedUpdate pins that when the core update fails
+// and the provider config is rolled back, the capture matcher is rebuilt from the restored config,
+// so a rebuild made while the failed update was in flight cannot leave it missing the patterns of
+// the provider that is still active.
+func TestUpdateProviderConfigRebuildsCaptureAfterAFailedUpdate(t *testing.T) {
+	listed := configstore.ProviderConfig{
+		Keys:          []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}},
+		NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id"}},
+	}
+	c := &Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: listed}}
+	account := &rebuildInUpdateAccount{Account: NewBaseAccount(c), config: c}
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown()
+	c.SetBifrostClient(client)
+	c.RebuildProviderForwardMatcher()
+	if m := c.GetProviderForwardMatcher(); m == nil || !m.union.Matches("x-team-id") {
+		t.Fatal("the listed provider's pattern is captured before the update")
+	}
+
+	cleared := listed
+	cleared.NetworkConfig = &schemas.NetworkConfig{}
+	account.armed.Store(true)
+	if err := c.UpdateProviderConfig(context.Background(), schemas.OpenAI, cleared); err == nil {
+		t.Fatal("the update must fail when the core update fails")
+	}
+	account.armed.Store(false)
+	if got := c.Providers[schemas.OpenAI].NetworkConfig.ForwardHeaders; len(got) != 1 || got[0] != "x-team-id" {
+		t.Fatalf("the provider config is rolled back, got %v", got)
+	}
+	if m := c.GetProviderForwardMatcher(); m == nil || !m.union.Matches("x-team-id") {
+		t.Fatal("after the rollback the capture matcher covers the still-active provider's list again")
+	}
 }
