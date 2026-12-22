@@ -22,7 +22,7 @@ const pinRouterID = "pin"
 
 // pinRouterPlugin builds a routing plugin with one conditional router, named name, that sends the
 // requests condition holds for to target, with fallbacks as the target's fallback chain.
-func pinRouterPlugin(t *testing.T, governance *MockGovernance, name, condition string, target configstoreTables.TableModelRouterTarget, fallbacks ...configstoreTables.RoutingFallback) (*RoutingPlugin, *rules.TestStores) {
+func pinRouterPlugin(t *testing.T, governance Governance, name, condition string, target configstoreTables.TableModelRouterTarget, fallbacks ...configstoreTables.RoutingFallback) (*RoutingPlugin, *rules.TestStores) {
 	t.Helper()
 	ctx := context.Background()
 	store, err := rules.NewTestStores(ctx, t.TempDir(), rules.NewMockLogger())
@@ -509,6 +509,50 @@ func TestPreRequestHook_FallbackOutsideAccessIsLogged(t *testing.T) {
 	}
 }
 
+// fallbackAccessGovernance answers a fallback on Anthropic with an access of its own, as governance
+// does when the credential that serves the fallback is not a configured key.
+type fallbackAccessGovernance struct {
+	*MockGovernance
+	anthropic schemas.Access
+	asked     []schemas.RequestType
+}
+
+func (g *fallbackAccessGovernance) ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error) {
+	g.asked = append(g.asked, requestType)
+	if provider == schemas.Anthropic {
+		return g.anthropic, nil
+	}
+	return g.MockGovernance.ResolveFallbackAccess(ctx, provider, requestType)
+}
+
+// TestPreRequestHook_FallbackWarningAsksForTheFallbacksOwnAccess pins that each fallback is judged on
+// the access governance will match it against, not on the one the request's first attempt has.
+func TestPreRequestHook_FallbackWarningAsksForTheFallbacksOwnAccess(t *testing.T) {
+	accessTo := func(model string) schemas.Access {
+		return grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk-1", "vk", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{
+			{Provider: "openai", AllowedModels: schemas.WhiteList{"gpt-4o"}, KeyIDs: schemas.WhiteList{"*"}},
+			{Provider: "anthropic", AllowedModels: schemas.WhiteList{model}, KeyIDs: schemas.WhiteList{"*"}},
+		}))}, "", nil, grant.Union, nil)
+	}
+	mock := NewMockGovernance()
+	mock.Access = accessTo("claude-sonnet-4")
+	governance := &fallbackAccessGovernance{MockGovernance: mock, anthropic: accessTo("claude-opus-4")}
+	plugin, _ := pinRouterPlugin(t, governance, "Router", "model == 'm'", configstoreTables.TableModelRouterTarget{
+		Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1,
+	},
+		configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.Anthropic, Model: "claude-opus-4"}},
+		configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.OpenAI, Model: "gpt-4.1"}},
+	)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Model: "m"}}
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, []schemas.RequestType{schemas.ResponsesRequest, schemas.ResponsesRequest}, governance.asked)
+	warnings := fallbackWarnings(ctx)
+	require.Len(t, warnings, 1, "%v", warnings)
+	assert.Contains(t, warnings[0], "fallback openai/gpt-4.1 will be refused by governance")
+}
+
 // TestPreRequestHook_LargePayloadDoesNotWarnAboutDroppedFallbacks pins that the large-payload
 // path, which routes a synthetic request and copies back only its provider and model, does not
 // warn about a target fallback the request will never carry: no chain is attached, so nothing
@@ -550,6 +594,6 @@ func BenchmarkWarnFallbacksOutsideAccess(b *testing.B) {
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
 	b.ReportAllocs()
 	for b.Loop() {
-		plugin.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", "router", fallbacks)
+		plugin.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", "router", schemas.ChatCompletionRequest, fallbacks)
 	}
 }

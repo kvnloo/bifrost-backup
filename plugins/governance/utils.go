@@ -227,6 +227,26 @@ func hasDirectKeyAuth(ctx *schemas.BifrostContext) bool {
 	return ok
 }
 
+// callerCredentialServes reports whether the caller's own credential, not a configured key, is what
+// this attempt sends to provider: a direct key, or a token that skips key selection on a provider core
+// skips it for. The skip flag stays on the context across fallbacks, so the provider is checked the
+// way core checks it; core drops a direct key before any fallback. A keyless custom provider is sent
+// no key at all, a direct one included.
+func callerCredentialServes(ctx *schemas.BifrostContext, live *livestore.Store, provider schemas.ModelProvider, requestType schemas.RequestType) bool {
+	if hasDirectKeyAuth(ctx) {
+		p, ok := live.Collections.Providers.Get(string(provider))
+		return !ok || p.Config.CustomProviderConfig == nil || !p.Config.CustomProviderConfig.IsKeyLess
+	}
+	return skippedKeySelectionServes(ctx, live, provider, requestType)
+}
+
+// skippedKeySelectionServes is callerCredentialServes for the token alone, which is all a fallback
+// still carries.
+func skippedKeySelectionServes(ctx *schemas.BifrostContext, live *livestore.Store, provider schemas.ModelProvider, requestType schemas.RequestType) bool {
+	return bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) &&
+		bifrost.IsKeySkippingAllowed(configuredBaseProvider(live, provider), requestType)
+}
+
 // presentedGrantBearingCredential reports whether the request carried a credential that should have
 // produced a grant. Two do: a virtual key, and the identity a caller authenticated as. Each names an
 // entity whose access is configured somewhere, so failing to find that entity is a failed
@@ -410,7 +430,9 @@ func PresentedCredentialResolved(ctx *schemas.BifrostContext) bool {
 // recorded access (a direct provider key, or no credential on an open deployment) is unrestricted,
 // as it is there. Like the other admission questions it settles no limits, so callers run
 // PreRequestHook first and admission cannot double-count usage against the turns that follow.
-func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) (providerAllowed, modelAllowed bool) {
+//
+// catalog and live are the deployment's own, read as the turns read them (see requestAccess).
+func RecordedAccessReaches(ctx *schemas.BifrostContext, catalog *modelcatalog.ModelCatalog, live *livestore.Store, provider schemas.ModelProvider, model string) (providerAllowed, modelAllowed bool) {
 	if ctx == nil {
 		return true, true
 	}
@@ -432,7 +454,7 @@ func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelPr
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipModelCheck) || (skipProviderCheck && !providerConfigured) {
 		return true, true
 	}
-	return true, access.IsModelAllowed(string(provider), model)
+	return true, requestAccess(ctx, access, catalog, live, provider, schemas.RealtimeRequest, false).IsModelAllowed(string(provider), model)
 }
 
 // ResolvedVirtualKeyID returns the id of the virtual key the request resolved to, or "" when it
@@ -710,7 +732,7 @@ func contextOf(ctx *schemas.BifrostContext) context.Context {
 // no key that can serve the name, and core refuses that request at key selection anyway; so the
 // common alias request reads nothing from the context. A request that runs as written (a direct key,
 // skip key selection) never has an alias resolved, but is admitted on the literal access (see
-// literalAccessFor), so this access only widens what such a request may be told it reaches.
+// requestAccess), so this access never decides what such a request may use.
 func allowedThroughKeys(ctx context.Context, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, model string, providerConfig *configstore.ProviderConfig, keys []schemas.Key, allowed, keyIDs []string) bool {
 	if providerConfig == nil || !modelcatalog.HasKeyAliases(keys) {
 		return catalog.IsModelAllowedForProvider(provider, model, providerConfig, nil, schemas.WhiteList(allowed))
