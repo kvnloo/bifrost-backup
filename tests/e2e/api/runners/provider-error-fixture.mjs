@@ -163,6 +163,10 @@ const server = http.createServer((req, res) => {
 	if (req.method === "GET" && path === "/__hits") {
 		return send(200, {}, JSON.stringify({ data: [{ hits: { ...hits } }] }));
 	}
+	// Only this token gets a model listing: every other one is answered 404 below, as an upstream without one.
+	if (req.method === "GET" && path === "/v1/models" && req.headers.authorization === "Bearer caller-key") {
+		return send(200, {}, JSON.stringify({ object: "list", data: [{ id: "listed-for-caller-key", object: "model", created: 1700000000, owned_by: "fixture" }] }));
+	}
 	// Audio with no speech makes OpenAI answer a text, srt or vtt transcription with 200 and an empty or
 	// newline-only body. upstream-transcribe-empty answers "" and upstream-transcribe-newline answers "\n"; a
 	// JSON format gets the same empty body, which the gateway must still reject as there is nothing to decode.

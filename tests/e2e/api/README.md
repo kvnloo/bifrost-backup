@@ -476,7 +476,8 @@ completion gets it as server-sent chunks ending in `data: [DONE]`. Bifrost does 
 fallback once. A model may carry a `~tag` suffix (`upstream-500~run-1-a1`): the part before `~`
 picks the behaviour and the hit is counted under the full name, so a case counts its own attempts.
 `test-key` is the only credential it accepts: a request whose `Authorization` header carries any
-other bearer is refused with 401, as a provider refuses a caller's direct key.
+other bearer is refused with 401, as a provider refuses a caller's direct key. `GET /v1/models` is the
+exception: it lists one model for `caller-key` and answers 404 to every other bearer.
 
 The fixture also answers `POST /v1/audio/transcriptions` the way OpenAI answers audio with no
 speech: `upstream-transcribe-empty` returns 200 with an empty body and `upstream-transcribe-newline`

@@ -75,7 +75,7 @@ test("only the removed-routes scenario calls the routing rule and Complexity Rou
 
 test("every inference request carries the scenario's header unless it is sent to prove a router passes it", () => {
   for (const folder of scenarios) {
-    for (const r of requestsOf(folder).filter((r) => r.path.startsWith("v1/"))) {
+    for (const r of requestsOf(folder).filter((r) => r.method === "POST" && r.path.startsWith("v1/"))) {
       const gate = r.headers.find((h) => h.key === "x-mr-case");
       // A request that proves another value is not taken carries one no other scenario's router reads.
       if (gate && /another value of the header/.test(r.name)) assert.equal(gate.value, `${folder.id}-another-value-{{run_id}}`, `${folder.id}: ${r.name}`);

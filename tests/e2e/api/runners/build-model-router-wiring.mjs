@@ -36,6 +36,8 @@ import {
   catalogReadyAssertLines,
   mutationTest,
   cleanupTest,
+  allowDirectKeysItems,
+  restoreClientConfigItem,
   buildCollection,
   writeCollection,
   resolveOutPath,
@@ -281,8 +283,8 @@ function expandScenario(sc) {
       lines.push("if (pm.response.text().indexOf(expected) < 0 && errorMessageOf().indexOf(expected) < 0) { throw new Error('body does not contain ' + expected + ': ' + pm.response.text()); }");
     }
     for (const line of step.check || []) lines.push(line);
-    // step.query, a list of { key, value }, is the call's query string.
-    items.push(item(nextId("call"), name, request(method, url(path, step.query), body), events(null, singleTest(name, lines, cleanupTarget))));
+    // step.query, a list of { key, value }, is the call's query string, and step.headers its headers.
+    items.push(item(nextId("call"), name, request(method, url(path, step.query), body, Object.entries(step.headers || {}).map(([key, value]) => ({ key, value }))), events(null, singleTest(name, lines, cleanupTarget))));
   };
 
   const capture = (label, method, path, body, varName, jsExpr) => {
@@ -316,6 +318,9 @@ function expandScenario(sc) {
     } else if (endpoint === "embeddings") {
       path = ["v1", "embeddings"];
       body = { model: step.model, input: text };
+    } else if (endpoint === "messages") {
+      path = ["anthropic", "v1", "messages"];
+      body = { model: step.model, max_tokens: 16, messages: [{ role: "user", content: text }] };
     } else {
       path = ["v1", "chat", "completions"];
       body = { model: step.model, messages: [{ role: "user", content: text }] };
@@ -458,7 +463,7 @@ function expandScenario(sc) {
         if (!step.readd) created.providers.push(step.ref);
         mutation(`create provider ${step.ref}`, "POST", ["api", "providers"], {
           provider: nameSeg(sid, step.ref),
-          custom_provider_config: { base_provider_type: "openai" },
+          custom_provider_config: { base_provider_type: step.base || "openai" },
           network_config: { base_url: "{{fixture_url}}" },
         });
         // A key is named "<provider>-<key>", which is how targets, fallbacks and pins refer to it.
@@ -543,25 +548,8 @@ function expandScenario(sc) {
         break;
       }
       case "directKeys": {
-        // Turns allow_direct_keys on for the scenario: the client config is read, kept for the
-        // generated teardown to restore, and written back with direct keys allowed. The server
-        // reports log_retention_days 0 when it is unset but refuses 0 on a write, so an unset value
-        // is written as 365, the log cleaner's default, which keeps the retention the gateway had,
-        // as the content-logging suite restores it.
         created.directKeys = true;
-        const readName = uniq("read the client config");
-        items.push(item(nextId("read-config"), readName, request("GET", url(["api", "config"]), null), events(null, [
-          `pm.test(${jsLiteral(readName)}, function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });`,
-          `if (pm.response.code !== 200) { pm.execution.setNextRequest(${jsLiteral(cleanupTarget)}); return; }`,
-          "var cc = (pm.response.json() || {}).client_config || {};",
-          "if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
-          `pm.collectionVariables.set('mrdk_restore_${sid}', JSON.stringify({ client_config: cc }));`,
-          "cc.allow_direct_keys = true;",
-          `pm.collectionVariables.set('mrdk_body_${sid}', JSON.stringify({ client_config: cc }));`,
-        ])));
-        const writeName = uniq("allow direct keys");
-        items.push(item(nextId("allow-direct-keys"), writeName, { method: "PUT", header: [{ key: "Content-Type", value: "application/json" }], url: url(["api", "config"]), body: { mode: "raw", raw: `{{mrdk_body_${sid}}}` } },
-          events(null, mutationTest(writeName, [200], cleanupTarget))));
+        items.push(...allowDirectKeysItems({ sid, prefix: "mrdk", nextId, readName: uniq("read the client config"), writeName: uniq("allow direct keys"), cleanupTarget }));
         break;
       }
       case "updateKey": {
@@ -876,13 +864,7 @@ function expandScenario(sc) {
   };
   if (created.directKeys) {
     const name = teardown.length === 0 ? cleanupTarget : `cleanup: restore the client config [${sid}]`;
-    teardown.push(item(nextId("cleanup"), name, { method: "PUT", header: [{ key: "Content-Type", value: "application/json" }], url: url(["api", "config"]), body: { mode: "raw", raw: `{{mrdk_restore_${sid}}}` } },
-      events([`if (!pm.collectionVariables.get('mrdk_restore_${sid}')) { pm.execution.skipRequest(); }`], [
-        // Unlike a delete, a restore that fails leaves the gateway changed, so only 200 passes.
-        `pm.test(${jsLiteral(name)}, function () {`,
-        "  pm.expect(pm.response.code, 'restore status ' + pm.response.code + ' ' + pm.response.text().slice(0, 300)).to.eql(200);",
-        "});",
-      ])));
+    teardown.push(restoreClientConfigItem({ sid, prefix: "mrdk", id: nextId("cleanup"), name }));
   }
   for (const ref of [...created.routers].reverse()) del(`cleanup: delete router ${ref}`, ["api", "routing", "model-routers", nameSeg(sid, ref)]);
   for (const ref of [...created.vks].reverse()) del(`cleanup: delete virtual key ${ref}`, ["api", "governance", "virtual-keys", `{{scopeid_${sid}_${ref}}}`]);
@@ -1533,6 +1515,30 @@ const SCENARIOS = [
         { type: "targets", ref: "r", targets: [h.target("c", M)], fallbacks: [{ providerRef: "e", model: M, keyRef: "e-k1" }], label: "remove the target's pin" },
         { type: "send", session: "served", model: M, expect: { provider: "c", keyRef: "c-k2" }, label: "the session's next turn without the direct key is served on c by k2, the key its weights pick" },
         { type: "trail", has: [`Session stays on ${h.p("c")}/${M}`], hasNot: [`The key this session last used for ${h.p("c")}`], label: "the session kept the route and had no key binding to drop" },
+        { type: "api", method: "GET", path: ["v1", "models"], query: [{ key: "provider", value: h.p("c") }], headers: direct("caller-key"), expectStatus: 200, expectSubstr: "listed-for-caller-key", label: "a model listing with a direct key carries the models the provider lists for it" },
+        { type: "cleanup" },
+      ];
+    }),
+
+  scenario("fallback-access-caller-token", "A fallback is reported as refused only when governance will refuse it",
+    "A router's fallback names an Anthropic model that no configured key serves, under a virtual key that allows every model. Served by a configured key it will be refused, and the routing trail says so. A Claude Code OAuth token serves an Anthropic fallback in place of the configured keys, so the same fallback is not reported. A direct key serves only the first attempt, so the fallback is reported again.",
+    (h) => {
+      const M = h.m("ok", "a");
+      const oauth = { Authorization: "Bearer sk-ant-oat01-not-a-token", "User-Agent": "claude-cli/2.0.0 (external, cli)" };
+      const refused = `fallback ${h.p("n")}/claude-haiku-4-5 will be refused by governance`;
+      const send = { type: "send", endpoint: "messages", vkRef: "vk", model: "claude-haiku-4-5" };
+      return [
+        { type: "provider", ref: "a" },
+        { type: "provider", ref: "n", base: "anthropic" },
+        { type: "vk", ref: "vk", providers: [{ ref: "a" }, { ref: "n" }] },
+        { type: "router", ref: "r", cel: h.gate(), priority: 10, targets: [h.target("a", M)], fallbacks: [`n/claude-haiku-4-5`] },
+        { type: "directKeys" },
+        { ...send, label: "on the configured keys" },
+        { type: "trail", has: [refused], label: "the trail says the fallback will be refused" },
+        { ...send, headers: oauth, label: "with a Claude Code OAuth token" },
+        { type: "trail", has: [h.p("n")], hasNot: [refused], label: "the trail does not say the fallback will be refused" },
+        { ...send, headers: { "x-bf-direct-key": "true", Authorization: "Bearer test-key" }, label: "with a direct key" },
+        { type: "trail", has: [refused], label: "the trail says the fallback will be refused, since it runs without the direct key" },
         { type: "cleanup" },
       ];
     }),
