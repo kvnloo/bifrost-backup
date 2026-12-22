@@ -7809,29 +7809,11 @@ func executeRequestWithRetries[T any](
 		span.SetRetries(attempts)
 
 		// Surface caller-supplied extra headers (from x-bf-eh-* and direct-allowlist
-		// header forwarding) as span attributes so observability backends see the
-		// same set Bifrost forwards to the upstream provider. Credential-bearing values
-		// are redacted and the virtual key is dropped; see extraHeaderSpanAttribute.
-		exportHeaderAttributes := func(headers map[string][]string) {
-			for name, values := range headers {
-				if value, export := extraHeaderSpanAttribute(name, values); export {
-					// Write via the already-resolved span (C1), not tracer.SetAttribute,
-					// which re-resolves the span per call.
-					span.SetAttribute(schemas.AttrExtraHeaderPrefix+name, value)
-				}
-			}
-		}
-		if extraHeaders, ok := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
-			exportHeaderAttributes(extraHeaders)
-		}
-		// The Anthropic OAuth passthrough set no longer reaches ExtraHeaders (only the
-		// Anthropic provider forwards it), but the caller metadata it carries — x-app,
-		// x-claude-code-session-id, x-stainless-* — is what attribution keys on, and it was
-		// traced before the split. Merge it back in so observability is unchanged. Tracing
-		// only: this does not put those headers back on any provider request.
-		if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughHeaders).(map[string][]string); ok {
-			exportHeaderAttributes(passthrough)
-		}
+		// header forwarding), provider-forwarded client headers and the Anthropic OAuth
+		// passthrough set as span attributes, so observability backends see the same set
+		// Bifrost forwards upstream. Write via the already-resolved span, not
+		// tracer.SetAttribute, which re-resolves the span per call.
+		exportRequestHeaderSpanAttributes(ctx, span.SetAttribute)
 
 		// Make the LLM call the active span before attribute-population so that phase
 		// nests inside it rather than the preceding span (no valueCtx alloc; StartSpanID
@@ -8543,6 +8525,17 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			req.Context.SetValue(schemas.BifrostContextKeyWaitForUsage, true)
 		} else {
 			req.Context.ClearValue(schemas.BifrostContextKeyWaitForUsage)
+		}
+
+		// Provider-level header forwarding: select once per delivery from the captured client
+		// headers with this provider generation's list, so every retry, key rotation and
+		// injected-tool turn of the delivery reads the same set, and a fallback provider never
+		// inherits this one's. Raw passthrough keeps its own header policy and selects nothing.
+		// With no captured headers anywhere this is a pointer load per context level.
+		if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
+			req.Context.SelectForwardedHeaders(nil)
+		} else {
+			req.Context.SelectForwardedHeaders(config.ForwardHeaderMatcher())
 		}
 
 		bifrost.endCoreSpan(workerSetupSpan)

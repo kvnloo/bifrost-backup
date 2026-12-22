@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -5103,5 +5104,242 @@ func BenchmarkHandleProviderAPIError(b *testing.B) {
 				_ = HandleProviderAPIError(resp, &target)
 			}
 		})
+	}
+}
+
+// forwardedTestContext returns a context whose selection forwards x-team-id (two values),
+// x-shared and connection-free names, with ctxExtra as the context extra headers.
+func forwardedTestContext(t testing.TB, ctxExtra map[string][]string) *schemas.BifrostContext {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	c := schemas.NewForwardCandidates(4)
+	c.Add("x-team-id", "t1")
+	c.Add("x-team-id", "t2")
+	c.Add("x-shared", "from-client")
+	c.Add("x-static", "from-client")
+	c.Add("x-skipped", "from-client")
+	ctx.SetForwardCandidates(c)
+	m, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id", "x-shared", "x-static", "x-skipped"}, schemas.OpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx.SelectForwardedHeaders(m)
+	if ctxExtra != nil {
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, ctxExtra)
+	}
+	return ctx
+}
+
+// TestSetExtraHeadersForwardedPrecedence pins static < provider-forwarded < context extra headers
+// on both setters, the skip list, and that a name the context extra headers hold is applied once.
+// TestSetExtraHeadersNeverForwardProtocolOwnedHeaders pins that a forward_headers wildcard
+// covering content negotiation and framing names never lets a client value replace what the
+// provider set before calling either setter with no skip list.
+func TestSetExtraHeadersNeverForwardProtocolOwnedHeaders(t *testing.T) {
+	owned := []string{"content-type", "content-encoding", "accept-encoding", "accept", "te", "upgrade", "trailer", "expect", "range"}
+	newCtx := func(t *testing.T) *schemas.BifrostContext {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		c := schemas.NewForwardCandidates(len(owned) + 1)
+		for _, name := range owned {
+			c.Add(name, "client-"+name)
+		}
+		c.Add("x-team-id", "t1")
+		ctx.SetForwardCandidates(c)
+		m, err := schemas.NewForwardHeaderMatcher([]string{"content-*", "accept*", "t*", "u*", "e*", "r*", "x-*"}, schemas.OpenAI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx.SelectForwardedHeaders(m)
+		return ctx
+	}
+	t.Run("fasthttp", func(t *testing.T) {
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		req.Header.SetContentType("application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		SetExtraHeaders(newCtx(t), req, nil, nil)
+		if got := string(req.Header.ContentType()); got != "application/json" {
+			t.Fatalf("content-type = %q", got)
+		}
+		if got := string(req.Header.Peek("Accept")); got != "text/event-stream" {
+			t.Fatalf("accept = %q", got)
+		}
+		for _, name := range owned {
+			if strings.HasPrefix(string(req.Header.Peek(name)), "client-") {
+				t.Fatalf("%s took the client value", name)
+			}
+		}
+		if got := string(req.Header.Peek("x-team-id")); got != "t1" {
+			t.Fatalf("an ordinary listed header is still forwarded, got %q", got)
+		}
+	})
+	t.Run("net_http", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodPost, "http://upstream.invalid", nil)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		SetExtraHeadersHTTP(newCtx(t), req, nil, nil)
+		if got := strings.Join(req.Header.Values("Content-Type"), ","); got != "application/json" {
+			t.Fatalf("content-type = %q", got)
+		}
+		if got := strings.Join(req.Header.Values("Accept"), ","); got != "text/event-stream" {
+			t.Fatalf("accept = %q", got)
+		}
+		for _, name := range owned {
+			for _, v := range req.Header.Values(name) {
+				if strings.HasPrefix(v, "client-") {
+					t.Fatalf("%s took the client value", name)
+				}
+			}
+		}
+		if got := req.Header.Get("X-Team-Id"); got != "t1" {
+			t.Fatalf("an ordinary listed header is still forwarded, got %q", got)
+		}
+	})
+}
+
+func TestSetExtraHeadersForwardedPrecedence(t *testing.T) {
+	static := schemas.NewSecretVarMap(map[string]string{"x-static": "static", "x-only-static": "s"})
+	ctxExtra := map[string][]string{"X-Shared": {"from-ctx"}}
+
+	t.Run("fasthttp", func(t *testing.T) {
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		SetExtraHeaders(forwardedTestContext(t, ctxExtra), req, static, []string{"X-Skipped"})
+		var team []string
+		req.Header.VisitAll(func(k, v []byte) {
+			if strings.EqualFold(string(k), "x-team-id") {
+				team = append(team, string(v))
+			}
+		})
+		if strings.Join(team, ",") != "t1,t2" {
+			t.Fatalf("x-team-id = %v", team)
+		}
+		if got := string(req.Header.Peek("x-static")); got != "from-client" {
+			t.Fatalf("forwarded must win over static, got %q", got)
+		}
+		if got := string(req.Header.Peek("x-only-static")); got != "s" {
+			t.Fatalf("static header lost, got %q", got)
+		}
+		var shared []string
+		req.Header.VisitAll(func(k, v []byte) {
+			if strings.EqualFold(string(k), "x-shared") {
+				shared = append(shared, string(v))
+			}
+		})
+		if strings.Join(shared, ",") != "from-ctx" {
+			t.Fatalf("context extra headers win and the name is applied once, got %v", shared)
+		}
+		if len(req.Header.Peek("x-skipped")) != 0 {
+			t.Fatal("the provider skip list applies to forwarded headers")
+		}
+	})
+
+	t.Run("net_http", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodPost, "http://upstream.invalid", nil)
+		SetExtraHeadersHTTP(forwardedTestContext(t, ctxExtra), req, static, []string{"X-Skipped"})
+		if got := req.Header.Values("X-Team-Id"); strings.Join(got, ",") != "t1,t2" {
+			t.Fatalf("x-team-id = %v", got)
+		}
+		if got := req.Header.Get("X-Static"); got != "from-client" {
+			t.Fatalf("forwarded must win over static, got %q", got)
+		}
+		if got := req.Header.Values("X-Shared"); strings.Join(got, ",") != "from-ctx" {
+			t.Fatalf("context extra headers win and the name is applied once, got %v", got)
+		}
+		if req.Header.Get("X-Skipped") != "" {
+			t.Fatal("the provider skip list applies to forwarded headers")
+		}
+	})
+
+	t.Run("no_selection_changes_nothing", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		SetExtraHeaders(ctx, req, static, nil)
+		if len(req.Header.Peek("x-team-id")) != 0 || string(req.Header.Peek("x-static")) != "static" {
+			t.Fatal("with no selection only the static headers apply")
+		}
+	})
+}
+
+// BenchmarkSetExtraHeadersForwarded measures both setters with forwarding off and on.
+func BenchmarkSetExtraHeadersForwarded(b *testing.B) {
+	static := schemas.NewSecretVarMap(map[string]string{"x-static": "static"})
+	off := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	on := forwardedTestContext(b, nil)
+	for _, tc := range []struct {
+		name string
+		ctx  *schemas.BifrostContext
+	}{{"off", off}, {"on", on}} {
+		b.Run("fasthttp_"+tc.name, func(b *testing.B) {
+			req := fasthttp.AcquireRequest()
+			defer fasthttp.ReleaseRequest(req)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				req.Header.Reset()
+				SetExtraHeaders(tc.ctx, req, static, nil)
+			}
+		})
+		b.Run("net_http_"+tc.name, func(b *testing.B) {
+			req, _ := http.NewRequest(http.MethodPost, "http://upstream.invalid", nil)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				req.Header = make(http.Header, 4)
+				SetExtraHeadersHTTP(tc.ctx, req, static, nil)
+			}
+		})
+	}
+}
+
+// TestPassthroughAndExtraHeaderSetsIgnoreUnselectedForwardCandidates pins that captured client
+// headers no forward_headers list selected change nothing on the wire: the Anthropic OAuth
+// passthrough set and the context extra-header set come out exactly as they do with no
+// candidates at all, on both the buffered and the streaming passthrough paths.
+func TestPassthroughAndExtraHeaderSetsIgnoreUnselectedForwardCandidates(t *testing.T) {
+	build := func(withCandidates, streaming bool) string {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughHeaders, map[string][]string{
+			"authorization":   {"Bearer oauth-token"},
+			"anthropic-beta":  {"oauth-2025-04-20"},
+			"x-app":           {"cli"},
+			"accept-encoding": {"gzip, br"},
+			"x-bf-vk":         {"sk-bf-vk"},
+		})
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"x-trace": {"t-1"}})
+		if withCandidates {
+			candidates := schemas.NewForwardCandidates(2)
+			candidates.Add("x-team-id", "t1")
+			candidates.Add("x-app", "other")
+			ctx.SetForwardCandidates(candidates)
+			matcher, err := schemas.NewForwardHeaderMatcher([]string{"x-not-sent"}, schemas.Anthropic)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx.SelectForwardedHeaders(matcher)
+		}
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		SetExtraHeaders(ctx, req, nil, nil)
+		if streaming {
+			SetPassthroughHeadersForStreaming(ctx, req, schemas.Anthropic, nil)
+		} else {
+			SetPassthroughHeaders(ctx, req, schemas.Anthropic, nil)
+		}
+		var lines []string
+		for k, v := range req.Header.All() {
+			lines = append(lines, strings.ToLower(string(k))+": "+string(v))
+		}
+		slices.Sort(lines)
+		return strings.Join(lines, "\n")
+	}
+	for _, streaming := range []bool{false, true} {
+		without, with := build(false, streaming), build(true, streaming)
+		if without != with {
+			t.Fatalf("streaming=%v: headers changed by unselected candidates\nwithout:\n%s\nwith:\n%s", streaming, without, with)
+		}
+		if strings.Contains(with, "x-team-id") || strings.Contains(with, "x-bf-vk") {
+			t.Fatalf("streaming=%v: unexpected header on the wire:\n%s", streaming, with)
+		}
 	}
 }
