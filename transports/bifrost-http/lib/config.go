@@ -83,6 +83,9 @@ type StreamChunkInterceptor interface {
 type HandlerStore interface {
 	// GetHeaderMatcher returns the precompiled header matcher for header filtering
 	GetHeaderMatcher() *HeaderMatcher
+	// GetProviderForwardMatcher returns the capture matcher for provider-level header
+	// forwarding, or nil when no provider has a forward_headers list.
+	GetProviderForwardMatcher() *ProviderForwardMatcher
 	// GetStreamChunkInterceptor returns the interceptor for streaming chunks.
 	// Returns nil if no plugins are loaded or streaming interception is not needed.
 	GetStreamChunkInterceptor() StreamChunkInterceptor
@@ -892,6 +895,11 @@ type Config struct {
 
 	// Precompiled header matcher for header filtering. Rebuilt on config change.
 	headerMatcher atomic.Pointer[HeaderMatcher]
+	// Union of every provider's forward_headers list, for capture; nil when none has one.
+	providerForwardMatcher   atomic.Pointer[ProviderForwardMatcher]
+	providerForwardMatcherMu sync.Mutex          // serializes rebuilds so an older build never replaces a newer one
+	providerForwardInFlight  map[uint64][]string // serving lists of in-flight provider updates (holdServingForwardList)
+	providerForwardInFlightN uint64              // last in-flight id
 }
 
 // DefaultClientConfig is the default client config used when no config is provided.
@@ -1451,6 +1459,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := loadProviders(ctx, config, &configData); err != nil {
 		return nil, err
 	}
+	// 5a. Capture matcher for provider-level header forwarding, from the reconciled inventory, so a
+	// stored list forwards on the first request after a restart.
+	config.RebuildProviderForwardMatcher()
 	// 6. MCP config
 	loadMCPConfig(ctx, config, &configData)
 	for _, problem := range unresolvedInjectedTools(config.Providers, config.GetMCPClientNames()) {
@@ -10106,6 +10117,74 @@ func (c *Config) GetModelCatalog() *modelcatalog.ModelCatalog {
 	return c.ModelCatalog
 }
 
+// GetProviderForwardMatcher returns the capture matcher for provider-level header forwarding, or
+// nil when no provider has a forward_headers list. Lock-free.
+func (c *Config) GetProviderForwardMatcher() *ProviderForwardMatcher {
+	if c == nil {
+		return nil
+	}
+	return c.providerForwardMatcher.Load()
+}
+
+// RebuildProviderForwardMatcher recompiles the capture matcher from every provider's
+// forward_headers list. Rebuilds are serialized, and each reads the inventory under the config
+// read lock, so the last rebuild to finish reflects the latest inventory. A list that does not
+// validate is skipped; the write paths refuse such lists before they are stored.
+//
+// Every rebuild also keeps the serving lists of provider updates still in flight
+// (holdServingForwardList), so a rebuild made for any other reason, another provider's update or
+// reload included, never drops a list a provider is still serving.
+func (c *Config) RebuildProviderForwardMatcher() {
+	if c == nil {
+		return
+	}
+	c.providerForwardMatcherMu.Lock()
+	defer c.providerForwardMatcherMu.Unlock()
+	var patterns []string
+	for _, list := range c.providerForwardInFlight {
+		patterns = append(patterns, list...)
+	}
+	c.Mu.RLock()
+	for provider, pc := range c.Providers {
+		if pc.NetworkConfig == nil || len(pc.NetworkConfig.ForwardHeaders) == 0 {
+			continue
+		}
+		normalized, err := schemas.ValidateForwardHeaderPatterns(pc.NetworkConfig.ForwardHeaders)
+		if err != nil {
+			if logger != nil {
+				logger.Warn("provider %s: ignoring network_config.forward_headers: %v", provider, err)
+			}
+			continue
+		}
+		patterns = append(patterns, normalized...)
+	}
+	c.Mu.RUnlock()
+	c.providerForwardMatcher.Store(NewProviderForwardMatcher(patterns))
+}
+
+// holdServingForwardList keeps list, the already validated forward_headers list of the provider
+// generation still serving, in every capture rebuild until the returned release runs, and
+// rebuilds now. A provider update holds it from before it hands the new config to core until
+// core has published the new generation or the update has rolled back; release rebuilds again.
+// The caller must not hold c.Mu: the rebuild takes it after providerForwardMatcherMu.
+func (c *Config) holdServingForwardList(list []string) (release func()) {
+	c.providerForwardMatcherMu.Lock()
+	if c.providerForwardInFlight == nil {
+		c.providerForwardInFlight = make(map[uint64][]string)
+	}
+	c.providerForwardInFlightN++
+	id := c.providerForwardInFlightN
+	c.providerForwardInFlight[id] = list
+	c.providerForwardMatcherMu.Unlock()
+	c.RebuildProviderForwardMatcher()
+	return func() {
+		c.providerForwardMatcherMu.Lock()
+		delete(c.providerForwardInFlight, id)
+		c.providerForwardMatcherMu.Unlock()
+		c.RebuildProviderForwardMatcher()
+	}
+}
+
 // SetHeaderMatcher atomically stores a new precompiled header matcher.
 // Called when header filter config changes.
 func (c *Config) SetHeaderMatcher(m *HeaderMatcher) {
@@ -11190,8 +11269,22 @@ func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.Mode
 	// client.UpdateProvider will call GetConfigForProvider which needs RLock
 	c.Mu.Unlock()
 
+	// The capture matcher is published before the provider that needs it: it covers the new
+	// list and the list of the generation still serving, so a session that reads either one finds
+	// its headers captured. The serving list stays in every rebuild, whoever makes it, until core
+	// publishes the new generation (or the update rolls back); release then rebuilds without it,
+	// which drops a removed list.
+	var servingList []string
+	if existingConfig.NetworkConfig != nil {
+		servingList, _ = schemas.ValidateForwardHeaderPatterns(existingConfig.NetworkConfig.ForwardHeaders)
+	}
+	releaseServingList := c.holdServingForwardList(servingList)
+
 	// Update client provider - this may acquire its own locks
 	clientErr := c.client.UpdateProvider(provider)
+	if clientErr == nil {
+		releaseServingList()
+	}
 
 	// Re-acquire lock for cleanup (defer will unlock at function return)
 	c.Mu.Lock()
@@ -11201,6 +11294,11 @@ func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.Mode
 		if reflect.DeepEqual(c.Providers[provider], config) {
 			c.Providers[provider] = existingConfig
 		}
+		// The serving list is back in the inventory, so the hold ends with a rebuild from the
+		// restored state. The rebuild takes c.Mu.RLock, so the lock is released around it.
+		c.Mu.Unlock()
+		releaseServingList()
+		c.Mu.Lock()
 		// If database was updated, we can't rollback the transaction here
 		// but the in-memory state will be consistent
 		return fmt.Errorf("failed to update provider: %w", clientErr)
