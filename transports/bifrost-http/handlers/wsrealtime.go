@@ -647,11 +647,16 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 	native *nativeUpstream,
 ) (schemas.RealtimeUpstream, func(), *schemas.BifrostError) {
 	if connector, ok := rtProvider.(schemas.RealtimeConnector); ok {
-		upstream, bifrostErr := connector.ConnectRealtime(bifrostCtx, key, model, intent)
+		// A connector builds its own upstream request (Bedrock signs it); the selection is read
+		// by its header setter before signing. It rides on a child the connection keeps, so the
+		// session context the relay turns derive from never holds it.
+		connectCtx, cancelConnect := forwardSetupContext(bifrostCtx, sessionMatcher(h.client, h.config, rtProvider, providerKey))
+		upstream, bifrostErr := connector.ConnectRealtime(connectCtx, key, model, intent)
 		if bifrostErr != nil {
+			cancelConnect()
 			return nil, nil, bifrostErr
 		}
-		return upstream, func() { _ = upstream.Close() }, nil
+		return upstream, func() { _ = upstream.Close(); cancelConnect() }, nil
 	}
 
 	var wsURL string
@@ -1520,6 +1525,14 @@ func getSessionUpstream(pool *bfws.Pool, client *bifrost.Bifrost, store lib.Hand
 		}
 	}
 	return pool.Get(key, headers, proxyConfig)
+}
+
+// sessionMatcher returns the forward_headers matcher for a setup request made by provider (a
+// request the provider builds by hand: SDP exchange, Live WebRTC setup, client secrets, a
+// connector's signed request). Setup requests share no connection, so only the matcher matters.
+func sessionMatcher(client *bifrost.Bifrost, store lib.HandlerStore, provider any, providerKey schemas.ModelProvider) *schemas.ForwardHeaderMatcher {
+	matcher, _ := sessionForwardMatcher(client, store, provider, providerKey)
+	return matcher
 }
 
 // forwardSetupContext returns the context a session's setup request (handshake, SDP exchange,

@@ -159,6 +159,8 @@ func (h *RealtimeClientSecretsHandler) handleRequest(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// Setup only: the minted credential does not carry the forwarded headers.
+	selectSessionForwardHeaders(bifrostCtx, sessionMatcher(h.client, h.config, provider, providerKey))
 	resp, bifrostErr := sessionProvider.CreateRealtimeClientSecret(bifrostCtx, key, normalizedBody)
 	if bifrostErr != nil {
 		logger.Error("[realtime-client-secrets] upstream error: provider=%s model=%s error=%s",

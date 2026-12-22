@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -899,5 +902,73 @@ func TestRealtimeSessionVoiceKeepsItsForm(t *testing.T) {
 	}
 	if got := ExtractNestedVoice(json.RawMessage(`{"output":{"voice":{"id":"voice_123"}}}`)); got != "voice_123" {
 		t.Fatalf("ExtractNestedVoice(custom) = %q, want voice_123", got)
+	}
+}
+
+// TestRealtimeWebRTCSDPCarriesForwardedHeaders drives the GA and legacy SDP exchanges against a
+// fake upstream that parses the multipart request: the selected client header arrives once with
+// the static header it replaces gone, an unlisted one never, and auth and the multipart content
+// type stay the provider's.
+func TestRealtimeWebRTCSDPCarriesForwardedHeaders(t *testing.T) {
+	var mu sync.Mutex
+	var seen []*http.Request
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil || r.FormValue("sdp") != "offer-sdp" {
+			http.Error(w, "bad multipart", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		seen = append(seen, r)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/sdp")
+		_, _ = w.Write([]byte("answer-sdp"))
+	}))
+	defer server.Close()
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{
+		BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10,
+		ExtraHeaders: schemas.NewSecretVarMap(map[string]string{"x-team-id": "static"}),
+	}}, testNoopLogger{})
+	matcher, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id"}, schemas.OpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCtx := func() *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		c := schemas.NewForwardCandidates(2)
+		c.Add("x-team-id", "client")
+		c.Add("x-unlisted", "u")
+		ctx.SetForwardCandidates(c)
+		ctx.SelectForwardedHeaders(matcher)
+		return ctx
+	}
+	key := schemas.Key{ID: "k", Value: *schemas.NewSecretVar("sk-test")}
+	if answer, bifrostErr := provider.ExchangeRealtimeWebRTCSDP(newCtx(), key, "gpt-realtime", "offer-sdp", nil); bifrostErr != nil || answer != "answer-sdp" {
+		t.Fatalf("GA exchange: %q %v", answer, bifrostErr)
+	}
+	if answer, bifrostErr := provider.ExchangeLegacyRealtimeWebRTCSDP(newCtx(), key, "offer-sdp", nil, "gpt-realtime"); bifrostErr != nil || answer != "answer-sdp" {
+		t.Fatalf("legacy exchange: %q %v", answer, bifrostErr)
+	}
+	// A name the context extra headers hold with no values suppresses the forwarded value.
+	suppressed := newCtx()
+	suppressed.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"X-Team-Id": {}})
+	if answer, bifrostErr := provider.ExchangeRealtimeWebRTCSDP(suppressed, key, "gpt-realtime", "offer-sdp", nil); bifrostErr != nil || answer != "answer-sdp" {
+		t.Fatalf("suppressed exchange: %q %v", answer, bifrostErr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 3 {
+		t.Fatalf("upstream saw %d exchanges", len(seen))
+	}
+	if got := seen[2].Header.Values("X-Team-Id"); len(got) != 1 || got[0] != "static" {
+		t.Fatalf("an empty context extra header must suppress the forwarded value, x-team-id %v", got)
+	}
+	seen = seen[:2]
+	for i, r := range seen {
+		if got := r.Header.Values("X-Team-Id"); len(got) != 1 || got[0] != "client" {
+			t.Fatalf("exchange %d: x-team-id %v", i, got)
+		}
+		if r.Header.Get("X-Unlisted") != "" || r.Header.Get("Authorization") != "Bearer sk-test" || !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+			t.Fatalf("exchange %d headers %v", i, r.Header)
+		}
 	}
 }
