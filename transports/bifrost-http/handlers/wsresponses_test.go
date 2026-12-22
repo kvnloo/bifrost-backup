@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
 	"github.com/fasthttp/websocket"
 	bifrost "github.com/maximhq/bifrost/core"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -145,6 +147,64 @@ func TestCreateBifrostContextFromHeaders_BaggageSessionIDSetsGrouping(t *testing
 
 // A connection settles its identity at upgrade the way an HTTP request does at conversion, so
 // governance sees a settled request whether or not a key was presented.
+// forwardWSHandlerStore is a testWSHandlerStore that keeps a provider forward capture matcher.
+type forwardWSHandlerStore struct {
+	testWSHandlerStore
+	forward *lib.ProviderForwardMatcher
+}
+
+// GetProviderForwardMatcher returns the store's capture matcher.
+func (s forwardWSHandlerStore) GetProviderForwardMatcher() *lib.ProviderForwardMatcher {
+	return s.forward
+}
+
+// TestSessionForwardHeadersReachTheHandshakeOnce pins that a session captures listed setup headers,
+// that the selection is added to the upstream handshake once with its values in order, that it
+// replaces an ordinary header the provider sets, and that it never sets auth or a WebSocket
+// protocol header.
+func TestSessionForwardHeadersReachTheHandshakeOnce(t *testing.T) {
+	store := forwardWSHandlerStore{forward: lib.NewProviderForwardMatcher([]string{"x-team-*", "authorization", "sec-websocket-protocol", "openai-beta"})}
+	ctx, cancel := createBifrostContextFromHeaders(store, &sessionHeaders{headers: map[string][]string{
+		"x-team-id":              {"t1", "t2"},
+		"authorization":          {"Bearer client"},
+		"sec-websocket-protocol": {"client"},
+		"openai-beta":            {"client"},
+		"x-unlisted":             {"u"},
+	}})
+	defer cancel()
+	matcher, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id", "sec-websocket-protocol", "openai-beta"}, schemas.OpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx.SelectForwardedHeaders(matcher)
+	headers := mergeWebSocketHeaders(ctx, map[string]string{"Authorization": "Bearer provider", "OpenAI-Beta": "realtime=v1"})
+	if got := headers.Values("X-Team-Id"); strings.Join(got, ",") != "t1,t2" {
+		t.Fatalf("x-team-id = %v", got)
+	}
+	if headers.Get("Authorization") != "Bearer provider" || headers.Get("Sec-Websocket-Protocol") != "" {
+		t.Fatal("auth and WebSocket protocol headers stay under provider control")
+	}
+	if got := headers.Values("Openai-Beta"); strings.Join(got, ",") != "client" {
+		t.Fatalf("a listed header replaces the provider's static value, got %v", got)
+	}
+	if headers.Get("X-Unlisted") != "" {
+		t.Fatal("an unlisted header is never forwarded")
+	}
+
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"X-Team-Id": {"from-eh"}})
+	headers = http.Header{}
+	addForwardedSessionHeaders(ctx, headers)
+	if got := headers.Values("X-Team-Id"); strings.Join(got, ",") != "from-eh" {
+		t.Fatalf("a caller's x-bf-eh value wins over the forwarded one and is written once, got %v", got)
+	}
+
+	plain, cancelPlain := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{headers: map[string][]string{"x-team-id": {"t1"}}})
+	defer cancelPlain()
+	if plain.ForwardCandidates() != nil {
+		t.Fatal("no provider list: nothing captured")
+	}
+}
+
 func TestCreateBifrostContextFromHeaders_SettlesIdentity(t *testing.T) {
 	cases := map[string]struct {
 		setupHeaders *sessionHeaders
@@ -875,5 +935,460 @@ func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
 	}
 	if _, ok := extras["access_programs"]; ok {
 		t.Errorf("access_programs must be typed, not an extra param")
+	}
+}
+
+// wsForwardTestAccount is wsSpanTestAccount with a forward_headers list and a static header on
+// the OpenAI provider.
+type wsForwardTestAccount struct {
+	wsSpanTestAccount
+	forward []string
+}
+
+// GetConfigForProvider returns the OpenAI config with the account's forward_headers list and a
+// static x-team-id extra header the forwarded value must replace.
+func (a wsForwardTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	config, err := a.wsSpanTestAccount.GetConfigForProvider(p)
+	if err != nil {
+		return nil, err
+	}
+	config.NetworkConfig.ForwardHeaders = a.forward
+	config.NetworkConfig.ExtraHeaders = schemas.NewSecretVarMap(map[string]string{"x-team-id": "static", "x-static-only": "s"})
+	return config, nil
+}
+
+// wsAdmissionPlugin refuses or answers a turn in PreLLMHook, the way governance or a cache does.
+type wsAdmissionPlugin struct {
+	refuse, answer bool
+	reselect       *schemas.ForwardHeaderMatcher // a pre-hook that rewrites the forward selection on the context
+	extra          map[string][]string           // context extra headers the pre-hook sets
+}
+
+func (wsAdmissionPlugin) GetName() string { return "ws-admission" }
+func (wsAdmissionPlugin) Cleanup() error  { return nil }
+func (wsAdmissionPlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p wsAdmissionPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if p.reselect != nil {
+		ctx.SelectForwardedHeaders(p.reselect)
+	}
+	if p.extra != nil {
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, p.extra)
+	}
+	switch {
+	case p.refuse:
+		return req, &schemas.LLMPluginShortCircuit{Error: &schemas.BifrostError{StatusCode: schemas.Ptr(429), Error: &schemas.ErrorField{Message: "budget exceeded"}}}, nil
+	case p.answer:
+		return req, &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_cached")}}}, nil
+	}
+	return req, nil, nil
+}
+func (wsAdmissionPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// TestNativeWSForwardingProviderAdmitsBeforeDialing drives the native Responses WebSocket turn of a
+// provider with a forward_headers list through the real handler. A refused and a short-circuited
+// turn reach no upstream handshake; an admitted turn dials once through the pool's fresh-only
+// checkout with the listed client header replacing the static one, the unlisted header absent and
+// auth intact; and pool capacity is held only while the turn runs.
+func TestNativeWSForwardingProviderAdmitsBeforeDialing(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+	var mu sync.Mutex
+	var handshakes []http.Header
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		handshakes = append(handshakes, r.Header.Clone())
+		mu.Unlock()
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if _, _, err := c.ReadMessage(); err != nil {
+			return
+		}
+		_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","sequence_number":1,"response":{"id":"resp_1","model":"gpt-realtime","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer upstreamSrv.Close()
+	clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer clientSrv.Close()
+
+	config := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id"}}},
+	}}
+	config.RebuildProviderForwardMatcher()
+	store := forwardWSHandlerStore{forward: config.GetProviderForwardMatcher()}
+
+	runTurn := func(t *testing.T, plugin wsAdmissionPlugin, pool *bfws.Pool) {
+		t.Helper()
+		client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+			Account:    wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: upstreamSrv.URL}, forward: []string{"x-team-id"}},
+			Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+			LLMPlugins: []schemas.LLMPlugin{plugin},
+		})
+		require.NoError(t, err)
+		defer client.Shutdown()
+		h := &WSResponsesHandler{client: client, config: config, handlerStore: store, pool: pool, sessions: bfws.NewSessionManager(10)}
+		clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
+		require.NoError(t, err)
+		session := bfws.NewSession(clientConn)
+		defer session.Close()
+		ctx, cancel := createBifrostContextFromHeaders(store, &sessionHeaders{headers: map[string][]string{
+			"x-team-id": {"client"}, "x-unlisted": {"u"},
+		}})
+		defer cancel()
+		req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-realtime", Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}}}
+		require.True(t, h.tryNativeWSUpstream(session, ctx, req, []byte(`{"type":"response.create","model":"gpt-realtime","input":"hi"}`)))
+	}
+
+	for _, tc := range []struct {
+		name   string
+		plugin wsAdmissionPlugin
+	}{{"refused", wsAdmissionPlugin{refuse: true}}, {"short_circuited", wsAdmissionPlugin{answer: true}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			handshakes = nil
+			mu.Unlock()
+			pool := bfws.NewPool(&schemas.WSPoolConfig{MaxTotalConnections: 1})
+			defer pool.Close()
+			runTurn(t, tc.plugin, pool)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Empty(t, handshakes, "a turn the pre-hooks did not admit must not reach the provider")
+		})
+	}
+
+	t.Run("admitted", func(t *testing.T) {
+		mu.Lock()
+		handshakes = nil
+		mu.Unlock()
+		pool := bfws.NewPool(&schemas.WSPoolConfig{MaxTotalConnections: 1})
+		defer pool.Close()
+		runTurn(t, wsAdmissionPlugin{}, pool)
+		mu.Lock()
+		require.Len(t, handshakes, 1)
+		got := handshakes[0]
+		mu.Unlock()
+		require.Equal(t, []string{"client"}, got.Values("X-Team-Id"), "the forwarded value replaces the static header, once")
+		require.Equal(t, "s", got.Get("X-Static-Only"))
+		require.Empty(t, got.Get("X-Unlisted"))
+		require.Equal(t, "Bearer sk-test", got.Get("Authorization"))
+		// The turn released its fresh-only slot: the single-slot pool can dial again.
+		conn, err := pool.Get(bfws.PoolKey{Provider: schemas.OpenAI, KeyID: "test-key-1", Endpoint: "ws" + strings.TrimPrefix(upstreamSrv.URL, "http") + "/v1/responses"}, nil, nil)
+		require.NoError(t, err, "capacity must be restored after teardown")
+		pool.Discard(conn)
+	})
+
+	t.Run("an empty context extra header suppresses the forwarded value", func(t *testing.T) {
+		mu.Lock()
+		handshakes = nil
+		mu.Unlock()
+		pool := bfws.NewPool(&schemas.WSPoolConfig{MaxTotalConnections: 1})
+		defer pool.Close()
+		runTurn(t, wsAdmissionPlugin{extra: map[string][]string{"X-Team-Id": {}}}, pool)
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, handshakes, 1)
+		require.Equal(t, []string{"static"}, handshakes[0].Values("X-Team-Id"), "membership in the context extra headers wins over the forwarded value, as on HTTP")
+	})
+
+	t.Run("a pre-hook that rewrites the selection does not change the pinned handshake", func(t *testing.T) {
+		mu.Lock()
+		handshakes = nil
+		mu.Unlock()
+		rewrite, err := schemas.NewForwardHeaderMatcher([]string{"x-unlisted"}, schemas.OpenAI)
+		require.NoError(t, err)
+		pool := bfws.NewPool(&schemas.WSPoolConfig{MaxTotalConnections: 1})
+		defer pool.Close()
+		runTurn(t, wsAdmissionPlugin{reselect: rewrite}, pool)
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, handshakes, 1)
+		require.Equal(t, []string{"client"}, handshakes[0].Values("X-Team-Id"), "the pinned provider's list decides the handshake")
+		require.Empty(t, handshakes[0].Get("X-Unlisted"), "a header the pinned list does not name never reaches the handshake")
+	})
+}
+
+// wsAttemptCountPlugin counts the turns its pre-hook admitted and the attempts its post-hook
+// closed: a post-hook with an error, or the final chunk of a stream. Every attempt the pre-hook saw
+// must be closed exactly once.
+type wsAttemptCountPlugin struct {
+	pre, closed, errPost atomic.Int32
+	mu                   sync.Mutex
+	ids                  []string // per pre-hook, the id the attempt's log row is keyed by
+}
+
+func (*wsAttemptCountPlugin) GetName() string { return "ws-attempt-count" }
+func (*wsAttemptCountPlugin) Cleanup() error  { return nil }
+func (*wsAttemptCountPlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *wsAttemptCountPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.pre.Add(1)
+	id, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	if fallbackID, ok := ctx.Value(schemas.BifrostContextKeyFallbackRequestID).(string); ok && fallbackID != "" {
+		id = fallbackID
+	}
+	p.mu.Lock()
+	p.ids = append(p.ids, id)
+	p.mu.Unlock()
+	return req, nil, nil
+}
+func (p *wsAttemptCountPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if bifrostErr != nil {
+		p.errPost.Add(1)
+	}
+	if bifrostErr != nil || bifrost.IsFinalChunk(ctx) {
+		p.closed.Add(1)
+	}
+	return resp, bifrostErr, nil
+}
+
+// TestResponsesWSPublicRouteForwardsOnNativeAndBridge drives a Responses WebSocket turn through
+// the public /v1/responses route (upgrade, session, event loop) for a provider whose
+// forward_headers list names x-team-id. On the native path the listed client header reaches the
+// upstream handshake; when the native attempt fails before anything reached the client (refused
+// dial, upstream closing before a reply, an encrypted-reasoning refusal) the turn completes through
+// the HTTP bridge with the header on the upstream HTTP request. Only the refused dial, the exit the
+// fresh-only dial adds, closes the native attempt with an error post-hook and gives the bridge its
+// own request id. The two older exits keep their existing behavior: two pre-hooks, one closing
+// post-hook (the bridge's), no error post-hook, and one request id for both attempts.
+func TestResponsesWSPublicRouteForwardsOnNativeAndBridge(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+	for _, tc := range []struct {
+		name        string
+		mode        string // how the upstream WebSocket behaves
+		wantNative  bool
+		wantPre     int32 // pre-hooks run
+		wantClosed  int32 // post-hooks that close an attempt (an error or the final chunk)
+		wantErrPost int32 // post-hooks with an error
+		sameID      bool  // both attempts log under one request id
+	}{
+		{"native", "accept", true, 1, 1, 0, true},
+		{"bridge after a refused dial", "refuse_upgrade", false, 2, 2, 1, false},
+		{"bridge after the upstream closes before replying", "close_after_read", false, 2, 1, 0, true},
+		{"bridge after an encrypted reasoning refusal", "encrypted_refusal", false, 2, 1, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var wsHandshakes, httpRequests []http.Header
+			upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if websocket.IsWebSocketUpgrade(r) {
+					mu.Lock()
+					wsHandshakes = append(wsHandshakes, r.Header.Clone())
+					mu.Unlock()
+					if tc.mode == "refuse_upgrade" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					up := newWSTestUpgrader()
+					c, err := up.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer c.Close()
+					if _, _, err := c.ReadMessage(); err != nil {
+						return
+					}
+					switch tc.mode {
+					case "close_after_read":
+						return
+					case "encrypted_refusal":
+						_ = c.WriteMessage(websocket.TextMessage, []byte(fakeEncryptedRefusal))
+					default:
+						_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","sequence_number":1,"response":{"id":"resp_ws","object":"response","model":"gpt-realtime","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
+					}
+					time.Sleep(200 * time.Millisecond)
+					return
+				}
+				_, _ = io.ReadAll(r.Body)
+				mu.Lock()
+				httpRequests = append(httpRequests, r.Header.Clone())
+				mu.Unlock()
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_http\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-realtime\",\"output\":[]}}\n\n" +
+					"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_http\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-realtime\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"))
+			}))
+			defer upstreamSrv.Close()
+
+			counter := &wsAttemptCountPlugin{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account:    wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: upstreamSrv.URL}, forward: []string{"x-team-id"}},
+				Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+				LLMPlugins: []schemas.LLMPlugin{counter},
+			})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			config := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+				schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id"}}},
+			}}
+			config.RebuildProviderForwardMatcher()
+			pool := bfws.NewPool(&schemas.WSPoolConfig{})
+			defer pool.Close()
+			h := &WSResponsesHandler{
+				client: client, config: config, pool: pool, sessions: bfws.NewSessionManager(10),
+				handlerStore: forwardWSHandlerStore{forward: config.GetProviderForwardMatcher()},
+				upgrader:     websocket.FastHTTPUpgrader{CheckOrigin: func(*fasthttp.RequestCtx) bool { return true }},
+			}
+			r := router.New()
+			h.RegisterRoutes(r)
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			server := &fasthttp.Server{Handler: r.Handler}
+			go server.Serve(ln)     //nolint:errcheck
+			defer server.Shutdown() //nolint:errcheck
+
+			conn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/v1/responses", http.Header{
+				"X-Team-Id": {"client"}, "X-Unlisted": {"u"},
+			})
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"openai/gpt-realtime","input":"hi"}`)))
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+			for {
+				_, data, err := conn.ReadMessage()
+				require.NoError(t, err)
+				if strings.Contains(string(data), `"type":"error"`) {
+					t.Fatalf("turn failed: %s", data)
+				}
+				if strings.Contains(string(data), `"response.completed"`) {
+					break
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, wsHandshakes, 1, "the native attempt dials once")
+			require.Equal(t, []string{"client"}, wsHandshakes[0].Values("X-Team-Id"), "the listed header reaches the upstream handshake")
+			require.Empty(t, wsHandshakes[0].Get("X-Unlisted"))
+			if tc.wantNative {
+				require.Empty(t, httpRequests, "a native turn makes no HTTP request")
+			} else {
+				require.Len(t, httpRequests, 1, "the bridge sends the turn once")
+				require.Equal(t, []string{"client"}, httpRequests[0].Values("X-Team-Id"), "the listed header reaches the bridge's upstream request")
+				require.Empty(t, httpRequests[0].Get("X-Unlisted"))
+			}
+			require.Eventually(t, func() bool { return counter.closed.Load() == tc.wantClosed }, 2*time.Second, 10*time.Millisecond,
+				"closing post-hooks: got %d, want %d", counter.closed.Load(), tc.wantClosed)
+			time.Sleep(50 * time.Millisecond) // nothing more arrives late
+			require.Equal(t, tc.wantPre, counter.pre.Load(), "pre-hooks")
+			require.Equal(t, tc.wantClosed, counter.closed.Load(), "closing post-hooks")
+			require.Equal(t, tc.wantErrPost, counter.errPost.Load(), "error post-hooks")
+			counter.mu.Lock()
+			ids := slices.Clone(counter.ids)
+			counter.mu.Unlock()
+			if len(ids) == 2 {
+				if tc.sameID {
+					require.Equal(t, ids[0], ids[1], "both attempts log under one request id, as before")
+				} else {
+					require.NotEqual(t, ids[0], ids[1], "the bridge attempt logs under its own request id")
+				}
+			}
+		})
+	}
+}
+
+// lockedGettersStore fails if a caller reaches the getters that take a config lock.
+type lockedGettersStore struct{ testWSHandlerStore }
+
+// GetMCPHeaderCombinedAllowlist panics: the feature-off path must not reach it.
+func (lockedGettersStore) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
+	panic("GetMCPHeaderCombinedAllowlist takes muMCP and must not run with no forward list")
+}
+
+// GetHeaderMatcher panics: the feature-off path must not reach it.
+func (lockedGettersStore) GetHeaderMatcher() *lib.HeaderMatcher {
+	panic("GetHeaderMatcher must not run with no forward list")
+}
+
+// TestSessionForwardOffTakesNoLock pins that with no forward_headers list on any provider a
+// session's capture and provider lookup return on one atomic load, before any locked getter.
+func TestSessionForwardOffTakesNoLock(t *testing.T) {
+	store := lockedGettersStore{}
+	if c := lib.CaptureSessionForwardCandidates(store, map[string][]string{"x-team-id": {"t1"}}); c != nil {
+		t.Fatal("nothing is captured with no list")
+	}
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: wsSpanTestAccount{baseURL: "http://upstream.invalid"}, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	if p, m := sessionProviderGeneration(client, store, schemas.OpenAI); p == nil || m != nil {
+		t.Fatalf("provider %v matcher %v", p, m)
+	}
+}
+
+// BenchmarkSessionForwardSetup measures a session's whole forwarding setup, with and without a
+// forward_headers list on the provider: capture from the handshake headers, the provider and
+// matcher lookup, selection, and writing the selection into the upstream handshake headers.
+func BenchmarkSessionForwardSetup(b *testing.B) {
+	headers := map[string][]string{"x-team-id": {"t1", "t2"}, "x-unlisted": {"u"}, "user-agent": {"sdk"}}
+	for _, tc := range []struct {
+		name  string
+		list  []string
+		store lib.HandlerStore
+	}{
+		{"without_list", nil, testWSHandlerStore{}},
+		{"with_list", []string{"x-team-id"}, forwardWSHandlerStore{forward: lib.NewProviderForwardMatcher([]string{"x-team-id"})}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account: wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: "http://upstream.invalid"}, forward: tc.list},
+				Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer client.Shutdown()
+			upstream := make(http.Header, 4)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				ctx.SetForwardCandidates(lib.CaptureSessionForwardCandidates(tc.store, headers))
+				_, matcher := sessionProviderGeneration(client, tc.store, schemas.OpenAI)
+				selectSessionForwardHeaders(ctx, matcher)
+				clear(upstream)
+				upstream.Set("Authorization", "Bearer sk-test")
+				addForwardedSessionHeaders(ctx, upstream)
+				ctx.Cancel()
+			}
+		})
+	}
+}
+
+// BenchmarkSessionForwardOff measures a session turn's forwarding work with no list on any
+// provider: capture, provider lookup and selection.
+func BenchmarkSessionForwardOff(b *testing.B) {
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: wsSpanTestAccount{baseURL: "http://upstream.invalid"}, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Shutdown()
+	store := lockedGettersStore{}
+	headers := map[string][]string{"x-team-id": {"t1"}, "user-agent": {"sdk"}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ctx.SetForwardCandidates(lib.CaptureSessionForwardCandidates(store, headers))
+		_, matcher := sessionProviderGeneration(client, store, schemas.OpenAI)
+		selectSessionForwardHeaders(ctx, matcher)
 	}
 }

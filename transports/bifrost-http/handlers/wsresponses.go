@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/fasthttp/router"
 	ws "github.com/fasthttp/websocket"
+	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -317,7 +319,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	req *schemas.BifrostResponsesRequest,
 	rawEvent []byte,
 ) bool {
-	provider := h.client.GetProviderByKey(req.Provider)
+	// The provider instance and its forward_headers matcher come from one config generation, so
+	// the endpoint, credentials, forwarded headers and the pooling decision always agree.
+	provider, forwardMatcher := sessionProviderGeneration(h.client, h.config, req.Provider)
 	if provider == nil {
 		return false
 	}
@@ -343,8 +347,18 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	}
 
 	// Validate the pinned upstream matches the current request's provider, key and endpoint: a
-	// connection dialed before a base URL change still points at the old host.
-	hasForwardedHeaders := hasWebSocketForwardedHeaders(ctx)
+	// connection dialed before a base URL change still points at the old host. A provider with a
+	// forward_headers list dials a fresh-only upstream every turn, like request-scoped headers. The
+	// pooling decision comes from the pinned matcher alone; its selection is made after admission,
+	// immediately before the handshake headers are built, so nothing a pre-hook writes to the
+	// context changes what the pinned provider's handshake carries. A provider without a list
+	// clears any selection, so a pooled or x-bf-eh-* dial never carries forwarded headers.
+	providerForwards := forwardMatcher != nil
+	if !providerForwards {
+		ctx.SelectForwardedHeaders(nil)
+	}
+	hasForwardedHeaders := hasWebSocketForwardedHeaders(ctx) || providerForwards
+	poolKey := bfws.PoolKey{Provider: req.Provider, KeyID: key.ID, Endpoint: wsURL}
 	if upstream != nil && !upstream.IsClosed() &&
 		(upstream.Provider() != req.Provider || upstream.KeyID() != key.ID || upstream.Endpoint() != wsURL || hasForwardedHeaders) {
 		h.pool.Discard(upstream)
@@ -352,9 +366,15 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		upstream = nil
 	}
 
-	// If request-scoped headers are present, do not use the shared pool: pooling
+	// A provider with a forward_headers list dials only after the pre-hooks admit the turn (below),
+	// so a refused or locally answered turn never sends the client's headers upstream.
+	// Request-scoped x-bf-eh-* headers alone keep the dial here, before the pre-hooks: pooling
 	// those dials either leaks metadata across clients or explodes pool key cardinality.
-	if hasForwardedHeaders {
+	var releaseFresh func()
+	if providerForwards {
+		upstream = nil
+		upstreamFromPool = false
+	} else if hasForwardedHeaders {
 		headers := mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key))
 		upstream, err = bfws.DialUpstream(wsURL, headers, req.Provider, key.ID, proxyConfig)
 		if err != nil {
@@ -364,12 +384,6 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		upstreamFromPool = false
 		defer upstream.Close()
 	} else if upstream == nil || upstream.IsClosed() {
-		poolKey := bfws.PoolKey{
-			Provider: req.Provider,
-			KeyID:    key.ID,
-			Endpoint: wsURL,
-		}
-
 		headers := mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key))
 
 		upstream, err = h.pool.Get(poolKey, headers, proxyConfig)
@@ -381,7 +395,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	}
 
 	closeUpstream := func() {
-		if upstreamFromPool {
+		if releaseFresh != nil {
+			releaseFresh()
+		} else if upstreamFromPool {
 			h.pool.Discard(upstream)
 		} else if upstream != nil {
 			upstream.Close()
@@ -408,6 +424,36 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	if hooks.ShortCircuitResponse != nil {
 		writeWSShortCircuitResponse(session, hooks.ShortCircuitResponse)
 		return true
+	}
+
+	// abandonNativeAttempt closes the admitted native attempt when the fresh-only dial of a
+	// forwarding provider fails after admission, the one fallback exit this path adds: every
+	// pre-hook that ran gets its post-hook with the failure, the way core closes a failed attempt
+	// before a fallback, and the bridge gets its own attempt id so its log row does not overwrite
+	// this attempt's. The final-chunk marker stays unset so the turn's trace is not flushed under
+	// the bridge. The older fallback exits (upstream write failure, upstream closed before
+	// replying, refused encrypted reasoning) keep their existing behavior and do not call it.
+	abandonNativeAttempt := func(bifrostErr *schemas.BifrostError) {
+		if _, postErr := hooks.PostHookRunner(ctx, nil, bifrostErr); postErr != nil {
+			logger.Debug("native WS attempt for %s closed with post-hook error: %v", req.Provider, postErr)
+		}
+		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
+	}
+
+	// Admitted: dial the forwarding provider's upstream through the pool's fresh-only checkout,
+	// which counts against pool capacity and is never shared. Its slot is released exactly once,
+	// on whichever path ends the turn. A failed dial already released its reservation.
+	if providerForwards {
+		selectSessionForwardHeaders(ctx, forwardMatcher)
+		freshUpstream, dialErr := h.pool.GetFresh(poolKey, mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key)), proxyConfig)
+		if dialErr != nil {
+			logger.Warn("failed to dial upstream WS connection for %s with forwarded headers: %v, falling back to HTTP bridge", req.Provider, dialErr)
+			abandonNativeAttempt(newBifrostError(502, "upstream_connection_error", "failed to dial upstream websocket"))
+			return false
+		}
+		upstream = freshUpstream
+		releaseFresh = sync.OnceFunc(func() { h.pool.Discard(freshUpstream) })
+		defer releaseFresh()
 	}
 
 	// Retrieve tracer and traceID up front: they drive both chunk accumulation and
@@ -937,6 +983,11 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 	// governance refuses a request nobody settled, and a keyless connection is not that.
 	lib.SettleIdentity(ctx)
 
+	// Provider-level header forwarding: the session's provider selects from these at setup.
+	if candidates := lib.CaptureSessionForwardCandidates(handlerStore, setupHeaders.headers); candidates != nil {
+		ctx.SetForwardCandidates(candidates)
+	}
+
 	// Forward x-bf-* headers
 	matcher := (*lib.HeaderMatcher)(nil)
 	if handlerStore != nil {
@@ -1069,6 +1120,7 @@ func mergeWebSocketHeaders(ctx *schemas.BifrostContext, providerHeaders map[stri
 	for key, value := range providerHeaders {
 		merged.Set(key, value)
 	}
+	addForwardedSessionHeaders(ctx, merged)
 	if extraHeaders, ok := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
 		for key, values := range extraHeaders {
 			if len(values) == 0 || isSecurityDeniedExtraHeader(key) {
@@ -1081,6 +1133,80 @@ func mergeWebSocketHeaders(ctx *schemas.BifrostContext, providerHeaders map[stri
 		}
 	}
 	return merged
+}
+
+// sessionProviderGeneration returns the provider instance that serves a session turn and the
+// forward_headers matcher compiled for that same instance. With no list on any provider (the
+// capture matcher is nil, one atomic load) it returns the provider with a nil matcher and takes
+// no lock.
+func sessionProviderGeneration(client *bifrost.Bifrost, store lib.HandlerStore, provider schemas.ModelProvider) (schemas.Provider, *schemas.ForwardHeaderMatcher) {
+	if store == nil || store.GetProviderForwardMatcher() == nil {
+		return client.GetProviderByKey(provider), nil
+	}
+	return client.GetProviderForSession(provider)
+}
+
+// selectSessionForwardHeaders selects, for the provider serving a realtime or WebSocket session,
+// the captured client headers its forward_headers matcher names, and reports whether that provider
+// has a list. A provider with a list never shares an upstream connection, even when nothing
+// matched, so the pooling decision depends on the provider config only.
+func selectSessionForwardHeaders(ctx *schemas.BifrostContext, matcher *schemas.ForwardHeaderMatcher) bool {
+	ctx.SelectForwardedHeaders(matcher)
+	return matcher != nil
+}
+
+// isSessionProtocolHeader reports whether a lowercased setup header belongs to the provider's
+// credentials, the HTTP framing or the WebSocket handshake, which a forwarded client header never
+// sets: the provider-level refused set (schemas.IsForwardRefusedHeader) plus sec-websocket-*.
+func isSessionProtocolHeader(name string) bool {
+	return schemas.IsForwardRefusedHeader(name) || strings.HasPrefix(name, "sec-websocket-")
+}
+
+// addForwardedSessionHeaders writes the selected provider-forwarded client headers into a session's
+// upstream setup headers with the precedence resolved once: static extra headers < forwarded <
+// context extra headers. A listed name replaces the provider's static value, and when the context
+// extra headers also hold it (any letter case) their values are written instead, so the winner
+// reaches the handshake or setup request exactly once even on routes that apply no other extra
+// header. Presence decides, as on the HTTP setters: a name the context extra headers hold with no
+// values suppresses the forwarded value. A security-denied or protocol name is left alone.
+func addForwardedSessionHeaders(ctx *schemas.BifrostContext, headers http.Header) {
+	forwarded := ctx.ForwardedHeaders()
+	if forwarded == nil {
+		return
+	}
+	extraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	for _, name := range forwarded.Names() {
+		if isSessionProtocolHeader(name) || isSecurityDeniedExtraHeader(name) {
+			continue
+		}
+		values := forwarded.Values(name)
+		if override, ok := headerValuesFold(extraHeaders, name); ok {
+			// Membership decides, as on the HTTP setters: an empty override suppresses the
+			// forwarded value and leaves the provider's static value alone.
+			if len(override) == 0 {
+				continue
+			}
+			values = override
+		}
+		headers.Del(name)
+		for _, v := range values {
+			headers.Add(name, v)
+		}
+	}
+}
+
+// headerValuesFold returns the values headers holds for name under any letter case. A direct
+// lookup first, then O(H) EqualFold comparisons; no allocation.
+func headerValuesFold(headers map[string][]string, name string) ([]string, bool) {
+	if v, ok := headers[name]; ok {
+		return v, true
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			return v, true
+		}
+	}
+	return nil, false
 }
 
 func hasWebSocketForwardedHeaders(ctx *schemas.BifrostContext) bool {
