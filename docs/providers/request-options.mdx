@@ -896,6 +896,74 @@ Result:
 - Provider receives `session-id: sess-abc-123` in the request headers.
 - OTel `llm.call` span gets attribute `gen_ai.request.extra_header.session-id = "sess-abc-123"` so you can filter or group traces by session in Grafana, Datadog, Honeycomb, Langfuse, etc.
 
+### Provider Forwarded Headers (network_config.forward_headers)
+
+**Configured on:** the provider, as `network_config.forward_headers`
+**Type:** `[]string` (exact names or prefixes ending in `*`)
+**Required:** No
+
+Let a client send a header under its own name and have one provider forward it, without the `x-bf-eh-` prefix. Each provider forwards only the headers its own list names. A fallback to another provider carries a header through this feature only when that provider's own list names it too, and a provider without a list forwards none this way. A header that the global allowlist (`client.header_filter_config.allowlist`) already forwards under its own name still reaches every provider, listed or not; to keep a header on one provider, name it in that provider's list and not in the global allowlist.
+
+<Tabs>
+<Tab title="config.json">
+```json
+{
+  "providers": {
+    "openai": {
+      "keys": [{ "name": "openai-key", "value": "env.OPENAI_API_KEY", "models": ["*"], "weight": 1 }],
+      "network_config": {
+        "forward_headers": ["openai-project", "x-tenant-*"]
+      }
+    }
+  }
+}
+```
+</Tab>
+<Tab title="API">
+A provider update replaces the whole `network_config` block, so a PUT that sends only `forward_headers` drops the provider's `base_url`, `extra_headers` and every other network setting. Read the provider, change `forward_headers`, and send the full configuration back. Masked values in the read (such as `extra_headers` values shown as `<REDACTED>`) are kept as stored when they come back unchanged.
+
+```bash
+curl --silent 'http://localhost:8080/api/providers/openai' \
+| jq '.network_config.forward_headers = ["openai-project", "x-tenant-*"]' \
+| curl --location --request PUT 'http://localhost:8080/api/providers/openai' \
+--header 'Content-Type: application/json' \
+--data @-
+```
+</Tab>
+<Tab title="Web UI">
+Open the provider, go to the **Network** tab, and enter the names in **Forward Client Headers**, comma separated.
+</Tab>
+</Tabs>
+
+A request through that provider then forwards the listed headers as sent:
+
+```bash
+curl --location 'http://localhost:8080/v1/chat/completions' \
+--header 'openai-project: proj_abc123' \
+--header 'x-tenant-region: eu' \
+--header 'Content-Type: application/json' \
+--data '{
+    "model": "openai/gpt-4o-mini",
+    "messages": [{"role": "user", "content": "Hello!"}]
+}'
+```
+
+Rules:
+- Names are case-insensitive. A prefix such as `x-tenant-*` matches every header that starts with `x-tenant-`. The exception is a header an MCP client names in its `allowed_extra_headers` (by exact name or prefix): a provider forwards it only when its list holds that exact name, such as `x-tenant-region`, and never through a prefix.
+- A bare `*`, a `*` anywhere but the end, an entry naming one of a fixed list of credential, gateway and protocol headers (`authorization`, `api-key`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `xi-api-key`, `cookie`, `host`, `content-length`, `content-type`, `content-encoding`, `accept-encoding`, `accept`, `expect`, `range`, `proxy-authorization`, `proxy-authenticate`, `proxy-connection`, `connection`, `keep-alive`, `te`, `trailer`, `transfer-encoding`, `upgrade`) and any `x-bf-*` name, including a prefix inside `x-bf-`, are refused with a 400 on save, and config.json fails to load. A prefix that would cover one of the fixed names (for example `auth*`) is accepted, but that header itself is still never forwarded. Any other header, including a custom credential header, is forwarded when an entry or a wildcard matches it, so list only what the provider should receive.
+- Precedence on the provider request: a static `extra_headers` value is replaced by the forwarded value, and an `x-bf-eh-*` value for the same name replaces both.
+- Headers the global header filter denies (`client.header_filter_config`), and headers named in a `Connection` header, are not forwarded.
+- Every retry and every chat, Responses, streaming and integration route (`/openai`, `/anthropic`, `/genai`, ...) to that provider carries the headers. Passthrough routes do not.
+- Realtime, Live, Gemini Live and speech sessions open one upstream connection for the session and forward the listed headers once, on its handshake. A provider with a list gives every such session its own upstream connection instead of a pooled one, even when the client sends none of the listed headers.
+- The Responses WebSocket mode works per turn: with a list, each admitted turn opens its own upstream connection, sends the listed headers on that connection's handshake, and closes it when the turn ends, instead of reusing a pooled one. The connection opens only after the turn is admitted, so a refused or locally answered turn (for example a cache hit) opens none.
+- WebRTC sessions forward the listed headers on their setup request only: the SDP exchange for Realtime (both the GA and the legacy route) and the session create call for Live. Turns relayed over the data channel after setup never carry them. Client secret requests forward them on the request that mints the secret, and the secret itself does not carry them.
+- Bedrock adds the listed headers before it signs the request (HTTP requests and the realtime handshake), so they are covered by the SigV4 signature. The exception is the signing inputs: `x-amz-date`, `x-amz-security-token` and `x-amz-content-sha256` are accepted in a Bedrock provider's list but never taken from the client, since Bedrock computes them itself.
+- When the OTel plugin is enabled, forwarded headers are attached to the `llm.call` span the same way as extra headers.
+
+<Warning>
+Before you downgrade to a version without `forward_headers`, clear the list on every provider and read each provider back to check it is gone. In the UI, clear the **Forward Client Headers** input and save. In the API or config.json, set `forward_headers` to `[]`. An older version ignores the field and forwards nothing, but a stored list it never rewrites stays in the config store and takes effect again on the next upgrade.
+</Warning>
+
 ### Log Metadata (x-bf-lh-\*)
 
 **Context Key:** `BifrostContextKeyRequestHeaders`  
