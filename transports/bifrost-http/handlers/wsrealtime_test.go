@@ -4,11 +4,19 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/fasthttp/router"
+	ws "github.com/fasthttp/websocket"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/valyala/fasthttp"
 )
@@ -276,4 +284,142 @@ func TestRealtimeIntegrationTypeFollowsTheRoute(t *testing.T) {
 			t.Errorf("%s: integration type %q, want %q", name, got, tc.want)
 		}
 	}
+}
+
+// startHeaderRecordingWSServer starts a WebSocket server that records every handshake's headers.
+func startHeaderRecordingWSServer(t *testing.T) (*httptest.Server, *[]http.Header, *sync.Mutex) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []http.Header
+	upgrader := ws.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Clone())
+		mu.Unlock()
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, &seen, &mu
+}
+
+// TestGetSessionUpstreamForwardsAndNeverShares pins the session dial: with a forward_headers list
+// the handshake carries the selected headers once and the connection is dialed fresh even when an
+// idle socket is seeded and nothing matched; without a list the seeded idle socket is reused.
+func TestGetSessionUpstreamForwardsAndNeverShares(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+	server, seen, mu := startHeaderRecordingWSServer(t)
+	pool := bfws.NewPool(&schemas.WSPoolConfig{MaxIdlePerKey: 5, MaxTotalConnections: 10, IdleTimeoutSeconds: 300, MaxConnectionLifetimeSeconds: 3600})
+	defer pool.Close()
+	key := bfws.PoolKey{Provider: schemas.OpenAI, KeyID: "k", Endpoint: "ws" + strings.TrimPrefix(server.URL, "http")}
+	store := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id"}}},
+	}}
+	store.RebuildProviderForwardMatcher()
+	fwdClient, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: server.URL}, forward: []string{"x-team-id"}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwdClient.Shutdown()
+	provider := fwdClient.GetProviderByKey(schemas.OpenAI)
+	sessionCtx := func(extra map[string][]string, values ...string) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		c := schemas.NewForwardCandidates(2)
+		for _, v := range values {
+			c.Add("x-team-id", v)
+		}
+		c.Add("x-unlisted", "u")
+		ctx.SetForwardCandidates(c)
+		if extra != nil {
+			ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, extra)
+		}
+		return ctx
+	}
+	lastHandshake := func() http.Header {
+		mu.Lock()
+		defer mu.Unlock()
+		return (*seen)[len(*seen)-1]
+	}
+
+	seeded, err := pool.Get(key, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Return(seeded)
+
+	// Forwarded over static, auth intact, unlisted absent, idle socket never borrowed, and the
+	// session context the relay lives on holds no selection afterwards.
+	firstCtx := sessionCtx(nil, "t1", "t2")
+	fresh, err := getSessionUpstream(pool, fwdClient, store, provider, firstCtx, key, map[string]string{"Authorization": "Bearer provider", "X-Team-Id": "static"}, nil)
+	if err != nil || fresh == seeded {
+		t.Fatalf("a provider with a list must dial fresh, err %v", err)
+	}
+	if firstCtx.ForwardedHeaders() != nil {
+		t.Fatal("the selection must ride on the handshake alone, never on the session context")
+	}
+	if got := lastHandshake(); strings.Join(got.Values("X-Team-Id"), ",") != "t1,t2" || got.Get("Authorization") != "Bearer provider" || got.Get("X-Unlisted") != "" {
+		t.Fatalf("handshake headers %v", got)
+	}
+	pool.Discard(fresh)
+
+	// Static only: no client value, the provider's header arrives once.
+	staticOnly, err := getSessionUpstream(pool, fwdClient, store, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), key, map[string]string{"X-Team-Id": "static"}, nil)
+	if err != nil || staticOnly == seeded {
+		t.Fatal("a provider with a list dials fresh even with no matching header")
+	}
+	if got := lastHandshake().Values("X-Team-Id"); strings.Join(got, ",") != "static" {
+		t.Fatalf("static only: %v", got)
+	}
+	pool.Discard(staticOnly)
+
+	// Extra header over forwarded: the caller's x-bf-eh value is written once.
+	override, err := getSessionUpstream(pool, fwdClient, store, provider, sessionCtx(map[string][]string{"X-Team-Id": {"from-eh"}}, "t1"), key, map[string]string{"X-Team-Id": "static"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastHandshake().Values("X-Team-Id"); strings.Join(got, ",") != "from-eh" {
+		t.Fatalf("extra header over forwarded: %v", got)
+	}
+	pool.Discard(override)
+
+	// An extra header named with no values suppresses the forwarded value, as on HTTP: membership
+	// decides, and the provider's static value stays.
+	emptyOverride, err := getSessionUpstream(pool, fwdClient, store, provider, sessionCtx(map[string][]string{"X-Team-Id": {}}, "t1"), key, map[string]string{"X-Team-Id": "static"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastHandshake().Values("X-Team-Id"); strings.Join(got, ",") != "static" {
+		t.Fatalf("empty extra header over forwarded: %v", got)
+	}
+	pool.Discard(emptyOverride)
+
+	// The provider changed under the session: forward nothing, still fresh.
+	stale, err := getSessionUpstream(pool, fwdClient, store, struct{ schemas.Provider }{provider}, sessionCtx(nil, "t1"), key, nil, nil)
+	if err != nil || stale == seeded || lastHandshake().Get("X-Team-Id") != "" {
+		t.Fatal("a session holding an older instance forwards nothing and never borrows the idle socket")
+	}
+	pool.Discard(stale)
+
+	// No list anywhere: the idle socket is reused as before.
+	plainClient, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: wsSpanTestAccount{baseURL: server.URL}, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plainClient.Shutdown()
+	reused, err := getSessionUpstream(pool, plainClient, &lib.Config{}, plainClient.GetProviderByKey(schemas.OpenAI), sessionCtx(nil, "t1"), key, nil, nil)
+	if err != nil || reused != seeded {
+		t.Fatal("a provider without a list reuses the idle socket as today")
+	}
+	pool.Discard(reused)
 }
