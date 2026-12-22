@@ -8,6 +8,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/valyala/fasthttp"
@@ -355,7 +356,7 @@ func TestRefuseUngrantedRealtimeModel(t *testing.T) {
 			ctx, cancel := newModelLimitedVirtualKeyContext(t)
 			defer cancel()
 
-			err := refuseUngrantedRealtimeModel(ctx, tc.provider, tc.model)
+			err := refuseUngrantedRealtimeModel(ctx, &lib.Config{}, tc.provider, tc.model)
 
 			if tc.wantAdmit {
 				if err != nil {
@@ -379,10 +380,39 @@ func TestRefuseUngrantedRealtimeModel(t *testing.T) {
 		ctx, cancel := newRealtimeGateContext(t)
 		defer cancel()
 		ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{Value: *schemas.NewSecretVar("sk-direct")})
-		if err := refuseUngrantedRealtimeModel(ctx, schemas.OpenAI, "gpt-realtime-mini"); err != nil {
+		if err := refuseUngrantedRealtimeModel(ctx, &lib.Config{}, schemas.OpenAI, "gpt-realtime-mini"); err != nil {
 			t.Fatalf("expected a caller with no recorded access to be admitted, got %v", err)
 		}
 	})
+}
+
+// TestRefuseUngrantedRealtimeModel_DirectKey checks that a direct key opens a session under the rule
+// its turns are checked by: an unrestricted key allows a model no configured key serves, and the same
+// request on a configured key is still refused.
+func TestRefuseUngrantedRealtimeModel_DirectKey(t *testing.T) {
+	catalog, err := modelcatalog.NewTestCatalog(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = catalog.Cleanup() })
+	live, _ := realtimeKeysForTest(t)
+	config := &lib.Config{ModelCatalog: catalog, LiveStore: live}
+	for _, direct := range []bool{false, true} {
+		ctx, cancel := newRealtimeGateContext(t)
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-open")
+		lib.RecordCredential(ctx, grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-open"))
+		ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{modelLimitedTestPermit{provider: schemas.OpenAI, model: "*"}}, "", nil, "",
+			func(provider, model string, allowed []string) bool {
+				return catalog.IsModelAllowedForProvider(schemas.ModelProvider(provider), model, nil, nil, allowed)
+			}))
+		if direct {
+			ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{Value: *schemas.NewSecretVar("sk-direct")})
+		}
+		if refusal := refuseUngrantedRealtimeModel(ctx, config, schemas.OpenAI, "gpt-realtime"); (refusal == nil) != direct {
+			t.Errorf("direct key %v: got refusal %v", direct, refusal)
+		}
+	}
 }
 
 // TestWSRealtimeHandleUpgrade_UngrantedModelRefusedBeforeUpgrade pins the model question's place in

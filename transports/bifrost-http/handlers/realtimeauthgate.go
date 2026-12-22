@@ -5,6 +5,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
 // realtimeAuthRefusalMessage is what an anonymous realtime caller is told. It names the two
@@ -112,8 +113,8 @@ func refuseUnresolvedRealtimeCredential(
 // no recorded access is never narrowed here.
 //
 // Returns nil when the connection may proceed.
-func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *schemas.BifrostError {
-	providerAllowed, modelAllowed := governance.RecordedAccessReaches(bifrostCtx, provider, model)
+func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, config *lib.Config, provider schemas.ModelProvider, model string) *schemas.BifrostError {
+	providerAllowed, modelAllowed := governance.RecordedAccessReaches(bifrostCtx, config.ModelCatalog, config.LiveStore, provider, model)
 	if !providerAllowed {
 		return newRealtimeWireBifrostError(403, string(schemas.ErrorTypePolicyProviderBlocked), fmt.Sprintf("Provider '%s' is not allowed", provider))
 	}
