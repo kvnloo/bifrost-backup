@@ -581,6 +581,135 @@ func TestRoot_UnwrapsChainedValueDelegates(t *testing.T) {
 //
 // The fix unwraps scoped parents to their valueDelegate (root) at construction
 // time, so derived.parent is root and the release of scope cannot affect it.
+// TestPluginScopeBehavesAsBeforeDeliveryScopes pins every BifrostContext method the delivery
+// scope work touched, called on a plugin scope, to its v2.10.0 behavior: only a delivery scope
+// stands in for the context it was made from. The one deliberate difference is Cancel: on v2.10.0
+// a plugin scope closed the shared done channel under its own once and left Err nil, so a later
+// cancel of the request context closed the channel twice and panicked; it now cancels the request
+// context.
+func TestPluginScopeBehavesAsBeforeDeliveryScopes(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, root, scope *BifrostContext)
+	}{
+		{"UnblockRestrictedWrites on a plugin scope leaves the request context blocked", func(t *testing.T, root, scope *BifrostContext) {
+			root.BlockRestrictedWrites()
+			scope.UnblockRestrictedWrites()
+			if !root.blockRestrictedWrites.Load() {
+				t.Fatal("a plugin scope ended the request context's block")
+			}
+		}},
+		{"BlockRestrictedWrites on a plugin scope does not block the request context", func(t *testing.T, root, scope *BifrostContext) {
+			scope.BlockRestrictedWrites()
+			if root.blockRestrictedWrites.Load() {
+				t.Fatal("a plugin scope blocked the request context")
+			}
+		}},
+		{"GetUserValues on a plugin scope holds only the scope's own values", func(t *testing.T, root, scope *BifrostContext) {
+			if got := scope.GetUserValues(); len(got) != 0 {
+				t.Fatalf("got %v, want the scope's own (empty) values", got)
+			}
+		}},
+		{"GetParentCtxWithUserValues on a plugin scope carries only the scope's own values", func(t *testing.T, root, scope *BifrostContext) {
+			if v := scope.GetParentCtxWithUserValues().Value(BifrostContextKeyRequestID); v != nil {
+				t.Fatalf("got %v, want the request context's value left out", v)
+			}
+		}},
+		{"a scope made from a released plugin scope keeps its logs off the request context", func(t *testing.T, root, scope *BifrostContext) {
+			scope.ReleasePluginScope()
+			nested := scope.WithPluginScope(new("nested"))
+			nested.Log(LogLevelInfo, "late")
+			if logs := root.DrainPluginLogs(); logs != nil {
+				t.Fatalf("got %v, want no logs on the request context", logs)
+			}
+		}},
+		{"GetPluginLogs on a released plugin scope is nil", func(t *testing.T, root, scope *BifrostContext) {
+			scope.Log(LogLevelInfo, "hello")
+			scope.ReleasePluginScope()
+			if logs := scope.GetPluginLogs(); logs != nil {
+				t.Fatalf("got %v, want nil from a released scope", logs)
+			}
+			if logs := root.GetPluginLogs(); len(logs) != 1 {
+				t.Fatalf("the request context keeps the log, got %v", logs)
+			}
+		}},
+		{"HasPluginLogs and DrainPluginLogs on a plugin scope never drain", func(t *testing.T, root, scope *BifrostContext) {
+			scope.Log(LogLevelInfo, "hello")
+			if scope.HasPluginLogs() || scope.DrainPluginLogs() != nil || !root.HasPluginLogs() {
+				t.Fatal("a plugin scope drained the shared store")
+			}
+		}},
+		{"the self key on a plugin scope answers with the request context", func(t *testing.T, root, scope *BifrostContext) {
+			if got := scope.Value(bifrostContextSelfKey{}); got != root {
+				t.Fatalf("got %p, want the request context %p", got, root)
+			}
+		}},
+		{"Cancel on a plugin scope cancels the request context once", func(t *testing.T, root, scope *BifrostContext) {
+			scope.Cancel()
+			select {
+			case <-root.Done():
+			default:
+				t.Fatal("the request context is not done")
+			}
+			if root.Err() != context.Canceled || scope.Err() != context.Canceled {
+				t.Fatalf("Err: root %v, scope %v; want context.Canceled on both", root.Err(), scope.Err())
+			}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := NewBifrostContext(context.Background(), NoDeadline)
+			defer root.Cancel()
+			root.SetValue(BifrostContextKeyRequestID, "r1")
+			c.run(t, root, root.WithPluginScope(new("p")))
+		})
+	}
+}
+
+// TestPluginLogStoreIsRecycledOnceAndNeverUnderAWriter pins the plugin log store's lifecycle when
+// deliveries share one request context: concurrent drains hand the store back to the pool once,
+// and a plugin scope that still holds the store after a drain never writes into a store another
+// request has taken from the pool. Each round checks that a fresh request sees only its own logs.
+func TestPluginLogStoreIsRecycledOnceAndNeverUnderAWriter(t *testing.T) {
+	for round := range 200 {
+		root := NewBifrostContext(context.Background(), NoDeadline)
+		root.SetForwardCandidates(NewForwardCandidates(0))
+		late := root.WithPluginScope(new("late"))
+		var wg sync.WaitGroup
+		for d := range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				delivery := root.ForDelivery()
+				for i := range 4 {
+					scope := delivery.WithPluginScope(new(fmt.Sprintf("d%d-%d", d, i)))
+					scope.Log(LogLevelInfo, "x")
+					scope.ReleasePluginScope()
+				}
+				delivery.DrainPluginLogs()
+			}()
+		}
+		wg.Wait()
+		root.DrainPluginLogs()
+		var others []*BifrostContext
+		for range 4 {
+			other := NewBifrostContext(context.Background(), NoDeadline)
+			other.WithPluginScope(new("own")).Log(LogLevelInfo, "own")
+			others = append(others, other)
+		}
+		late.Log(LogLevelInfo, "after the drain")
+		late.ReleasePluginScope()
+		for _, other := range others {
+			logs := other.DrainPluginLogs()
+			if len(logs) != 1 || logs[0].PluginName != "own" {
+				t.Fatalf("round %d: a fresh request drained %v, want only its own log", round, logs)
+			}
+			other.Cancel()
+		}
+		root.Cancel()
+	}
+}
+
 func TestNewBifrostContext_DerivedFromReleasedScope_NoPanic(t *testing.T) {
 	root := NewBifrostContext(context.Background(), NoDeadline)
 	pluginName := "release-race"
@@ -872,4 +1001,32 @@ func TestGetOrStoreOpencodeSession(t *testing.T) {
 			}
 		}
 	})
+}
+
+// BenchmarkPluginLogLifecycle measures one request's plugin log path: two plugin scopes that each
+// log once and are released, then the drain, on a request context and through a delivery scope.
+func BenchmarkPluginLogLifecycle(b *testing.B) {
+	run := func(b *testing.B, deliver bool) {
+		root := NewBifrostContext(context.Background(), NoDeadline)
+		defer root.Cancel()
+		if deliver {
+			root.SetForwardCandidates(NewForwardCandidates(0))
+		}
+		names := []*string{new("a"), new("b")}
+		b.ReportAllocs()
+		for b.Loop() {
+			ctx := root
+			if deliver {
+				ctx = root.ForDelivery()
+			}
+			for _, name := range names {
+				scope := ctx.WithPluginScope(name)
+				scope.Log(LogLevelInfo, "x")
+				scope.ReleasePluginScope()
+			}
+			ctx.DrainPluginLogs()
+		}
+	}
+	b.Run("request", func(b *testing.B) { run(b, false) })
+	b.Run("delivery", func(b *testing.B) { run(b, true) })
 }

@@ -90,9 +90,49 @@ func isReservedKey(key any) bool {
 // pluginLogStore holds plugin log entries accumulated during request processing.
 // It is shared between the root BifrostContext and all scoped contexts derived from it.
 // Uses a flat slice (not map) to minimize heap allocations.
+//
+// A store goes back to the pool exactly once, when it has been drained off its request context
+// and no plugin scope still holds it, so a scope that logs late never writes into a store another
+// request took from the pool. Entries logged after the drain are dropped.
 type pluginLogStore struct {
-	mu   sync.Mutex
-	logs []PluginLogEntry
+	mu      sync.Mutex
+	logs    []PluginLogEntry
+	holders int  // plugin scopes holding this store
+	drained bool // taken off its request context by DrainPluginLogs
+}
+
+// hold registers one more plugin scope on s. It fails once s has been drained.
+func (s *pluginLogStore) hold() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.drained {
+		return false
+	}
+	s.holders++
+	return true
+}
+
+// unhold drops one plugin scope's hold on s and puts s back in the pool when it was the last
+// holder of a drained store.
+func (s *pluginLogStore) unhold() {
+	s.mu.Lock()
+	s.holders--
+	recycle := s.recycleLocked()
+	s.mu.Unlock()
+	if recycle {
+		pluginLogStorePool.Put(s)
+	}
+}
+
+// recycleLocked resets s and reports whether it may go back to the pool: it has been drained and
+// no plugin scope holds it. The caller holds s.mu and puts s back after unlocking.
+func (s *pluginLogStore) recycleLocked() bool {
+	if !s.drained || s.holders > 0 {
+		return false
+	}
+	s.logs = make([]PluginLogEntry, 0, 8)
+	s.drained = false
+	return true
 }
 
 // pluginLogStorePool pools pluginLogStore instances to reduce per-request allocations.
@@ -141,10 +181,17 @@ func NewBifrostContext(parent context.Context, deadline time.Time) *BifrostConte
 	// ReleasePluginScope is called, which can happen before a derived context's
 	// watchCancellation goroutine has finished observing parent.Deadline()/Done().
 	// Pointing the derived parent at the long-lived root avoids that race.
+	// A context derived from a delivery scope (ForDelivery) keeps that delivery's forward state, so
+	// a request a provider derives for the same delivery (a poll, a voice listing) carries the same
+	// selection. The state is immutable and shared, so this copies one pointer.
+	var carried *forwardState
 	for {
 		bc, ok := parent.(*BifrostContext)
 		if !ok || bc.valueDelegate == nil {
 			break
+		}
+		if carried == nil && bc.isDeliveryScope() {
+			carried = bc.forward.Load()
 		}
 		parent = bc.valueDelegate
 	}
@@ -156,6 +203,9 @@ func NewBifrostContext(parent context.Context, deadline time.Time) *BifrostConte
 		blockRestrictedWrites: atomic.Bool{},
 	}
 	ctx.blockRestrictedWrites.Store(false)
+	if carried != nil {
+		ctx.forward.Store(carried)
+	}
 	// Only start goroutine if there's something to watch:
 	// - If we have a deadline, we need the timer
 	// - If parent can be cancelled (Done() != nil) AND is not a non-cancelling context
@@ -323,13 +373,27 @@ func (bc *BifrostContext) inheritedGrant() Grant {
 }
 
 // BlockRestrictedWrites returns true if restricted writes are blocked.
+// On a delivery scope it acts on the context the delivery was made from; a plugin scope sets
+// only its own flag.
 func (bc *BifrostContext) BlockRestrictedWrites() {
-	bc.blockRestrictedWrites.Store(true)
+	bc.standIn().blockRestrictedWrites.Store(true)
 }
 
-// UnblockRestrictedWrites unblocks restricted writes.
+// UnblockRestrictedWrites unblocks restricted writes, on the same context BlockRestrictedWrites
+// acts on, so a plugin scope can never end its request context's block.
 func (bc *BifrostContext) UnblockRestrictedWrites() {
-	bc.blockRestrictedWrites.Store(false)
+	bc.standIn().blockRestrictedWrites.Store(false)
+}
+
+// standIn returns the context bc acts for: the context a delivery scope was made from, or bc
+// itself for every other context, plugin scopes included. Every method a delivery scope delegates
+// (other than its own forward state) goes through here, so a delivery behaves exactly as the
+// context it was made from did before delivery scopes existed.
+func (bc *BifrostContext) standIn() *BifrostContext {
+	for bc.isDeliveryScope() {
+		bc = bc.valueDelegate
+	}
+	return bc
 }
 
 // Cancel cancels the context, closing the Done channel and setting the error to context.Canceled.
@@ -379,7 +443,14 @@ func (bc *BifrostContext) watchCancellation() {
 }
 
 // cancel closes the done channel and sets the error.
+// A scoped context (plugin or delivery scope) shares its root's done channel, so it cancels the
+// root: closing that channel under the scope's own once would leave Err nil and let the root
+// close it a second time, a panic.
 func (bc *BifrostContext) cancel(err error) {
+	if bc.valueDelegate != nil {
+		bc.Root().cancel(err)
+		return
+	}
 	bc.doneOnce.Do(func() {
 		bc.errMu.Lock()
 		bc.err = err
@@ -448,6 +519,11 @@ func (bc *BifrostContext) Err() error {
 // Otherwise checks the internal userValues map, then delegates to the parent context.
 func (bc *BifrostContext) Value(key any) any {
 	if bc.valueDelegate != nil {
+		// A delivery scope answers for itself, so a standard context wrapped around it still
+		// reaches its forward selection; grant lookups go through Root and are unaffected.
+		if _, ok := key.(bifrostContextSelfKey); ok && bc.isDeliveryScope() {
+			return bc
+		}
 		if bc.scopeSpanID != "" && key == BifrostContextKeySpanID {
 			return bc.scopeSpanID
 		}
@@ -799,6 +875,9 @@ func (bc *BifrostContext) updateValue(key any, update func(current any) any) {
 // If the parent is also a PluginContext, the values are merged with parent values
 // (this context's values take precedence over parent values).
 func (bc *BifrostContext) GetUserValues() map[any]any {
+	if bc.isDeliveryScope() {
+		return bc.valueDelegate.GetUserValues()
+	}
 	result := make(map[any]any)
 
 	// First, get parent's user values if parent is a PluginContext
@@ -856,6 +935,9 @@ func (bc *BifrostContext) TrustedValue(key any) any {
 
 // GetParentCtxWithUserValues returns a copy of the parent context with all user-set values merged in.
 func (bc *BifrostContext) GetParentCtxWithUserValues() context.Context {
+	if bc.isDeliveryScope() {
+		return bc.valueDelegate.GetParentCtxWithUserValues()
+	}
 	parentCtx := bc.parent
 	bc.valuesMu.RLock()
 	for k, v := range bc.userValues {
@@ -1167,13 +1249,15 @@ func AppendToContextList[T comparable](ctx *BifrostContext, key BifrostContextKe
 // idiomatic Go context handling (the stdlib context types are not pooled
 // either) and keeps the lifecycle race-free without atomics.
 func (bc *BifrostContext) WithPluginScope(name *string) *BifrostContext {
-	// Lazily initialize the plugin log store on the root context (CAS to avoid race)
-	if bc.pluginLogs.Load() == nil {
-		newStore := pluginLogStorePool.Get().(*pluginLogStore)
-		if !bc.pluginLogs.CompareAndSwap(nil, newStore) {
-			// Another goroutine initialized first — return unused store to pool
-			pluginLogStorePool.Put(newStore)
-		}
+	// A request context owns the plugin log store and makes it on first use; a plugin scope
+	// shares the store it holds; a delivery scope acts for the context it was made from. The new
+	// scope holds the store until ReleasePluginScope, so the store is never recycled under it.
+	owner := bc.standIn()
+	var store *pluginLogStore
+	if owner.valueDelegate == nil {
+		store = owner.acquirePluginLogStore()
+	} else if held := owner.pluginLogs.Load(); held != nil && held.hold() {
+		store = held
 	}
 
 	scoped := &BifrostContext{
@@ -1182,8 +1266,28 @@ func (bc *BifrostContext) WithPluginScope(name *string) *BifrostContext {
 		pluginScope:   name,
 		valueDelegate: bc,
 	}
-	scoped.pluginLogs.Store(bc.pluginLogs.Load())
+	scoped.pluginLogs.Store(store)
 	return scoped
+}
+
+// acquirePluginLogStore returns the request context's plugin log store, making it on first use
+// (CAS, so concurrent scopes share one), with one more holder registered on it. A store drained
+// between the load and the hold is already off the context, so the loop takes the next one.
+func (bc *BifrostContext) acquirePluginLogStore() *pluginLogStore {
+	for {
+		store := bc.pluginLogs.Load()
+		if store == nil {
+			fresh := pluginLogStorePool.Get().(*pluginLogStore)
+			if !bc.pluginLogs.CompareAndSwap(nil, fresh) {
+				pluginLogStorePool.Put(fresh) // another goroutine made the store first
+				continue
+			}
+			store = fresh
+		}
+		if store.hold() {
+			return store
+		}
+	}
 }
 
 // WithPluginScopeSpan is WithPluginScope with spanID as the parent of spans the plugin
@@ -1210,7 +1314,9 @@ func (bc *BifrostContext) ReleasePluginScope() {
 	if bc.valueDelegate == nil {
 		return // not a scoped context
 	}
-	bc.pluginLogs.Store(nil)
+	if store := bc.pluginLogs.Swap(nil); store != nil {
+		store.unhold()
+	}
 }
 
 // SetTraceAttribute adds an attribute to the root span for the current trace.
@@ -1231,30 +1337,51 @@ func (bc *BifrostContext) SetTraceAttribute(key string, value any) {
 // Log appends a structured log entry for the current plugin scope.
 // No-op if the context is not scoped to a plugin or has no log store.
 func (bc *BifrostContext) Log(level LogLevel, msg string) {
-	store := bc.pluginLogs.Load()
-	if bc.pluginScope == nil || store == nil {
+	if bc.isDeliveryScope() {
+		bc.valueDelegate.Log(level, msg) // logs under the identity of the context it was made from
 		return
 	}
-	store.mu.Lock()
-	store.logs = append(store.logs, PluginLogEntry{
-		PluginName: *bc.pluginScope,
-		Level:      level,
-		Message:    msg,
-		Timestamp:  time.Now().UnixMilli(),
-	})
-	store.mu.Unlock()
+	if bc.pluginScope == nil {
+		return
+	}
+	entry := PluginLogEntry{PluginName: *bc.pluginScope, Level: level, Message: msg, Timestamp: time.Now().UnixMilli()}
+	for {
+		store := bc.pluginLogs.Load()
+		if store == nil {
+			return // released, or made from a released scope
+		}
+		store.mu.Lock()
+		if !store.drained {
+			store.logs = append(store.logs, entry)
+			store.mu.Unlock()
+			return
+		}
+		store.mu.Unlock()
+		// The request context drained this store while the scope still held it (a stream's
+		// scopes outlive the drain after the pre-hooks): move to its current store, so the entry
+		// reaches the next drain instead of a store another request may take from the pool.
+		next := bc.Root().acquirePluginLogStore()
+		if bc.pluginLogs.CompareAndSwap(store, next) {
+			store.unhold()
+		} else {
+			next.unhold() // released or moved concurrently; look again
+		}
+	}
 }
 
 // GetPluginLogs returns a deep copy of all accumulated plugin log entries.
 // Thread-safe. Returns nil if no logs have been recorded.
 func (bc *BifrostContext) GetPluginLogs() []PluginLogEntry {
-	store := bc.pluginLogs.Load()
+	owner := bc.standIn()
+	store := owner.pluginLogs.Load()
 	if store == nil {
 		return nil
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if len(store.logs) == 0 {
+	// A store drained and recycled between the load and the lock may belong to another request
+	// now; only read it while it is still this context's.
+	if store.drained || owner.pluginLogs.Load() != store || len(store.logs) == 0 {
 		return nil
 	}
 	copied := make([]PluginLogEntry, len(store.logs))
@@ -1266,8 +1393,11 @@ func (bc *BifrostContext) GetPluginLogs() []PluginLogEntry {
 // without draining or copying. Lets hot callers skip a tracer lookup when
 // there is nothing to attach, while still leaving the buffer intact.
 func (bc *BifrostContext) HasPluginLogs() bool {
+	if bc.isDeliveryScope() {
+		return bc.valueDelegate.HasPluginLogs() // a delivery scope stands in for its source context
+	}
 	if bc.valueDelegate != nil {
-		return false // scoped contexts share the store but must not drain it
+		return false // plugin scopes share the store but must not drain it
 	}
 	store := bc.pluginLogs.Load()
 	if store == nil {
@@ -1275,7 +1405,7 @@ func (bc *BifrostContext) HasPluginLogs() bool {
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	return len(store.logs) > 0
+	return !store.drained && bc.pluginLogs.Load() == store && len(store.logs) > 0
 }
 
 // DrainPluginLogs transfers ownership of the plugin log slice to the caller.
@@ -1283,23 +1413,29 @@ func (bc *BifrostContext) HasPluginLogs() bool {
 // Returns nil if no logs have been recorded.
 // This should be called once on the root context after all plugin hooks have completed.
 func (bc *BifrostContext) DrainPluginLogs() []PluginLogEntry {
-	if bc.valueDelegate != nil {
-		return nil // scoped contexts must not drain the shared log store
+	if bc.isDeliveryScope() {
+		return bc.valueDelegate.DrainPluginLogs() // a delivery scope stands in for its source context
 	}
-	store := bc.pluginLogs.Load()
+	if bc.valueDelegate != nil {
+		return nil // plugin scopes must not drain the shared log store
+	}
+	// Swap, not load then store: of two concurrent drains (deliveries sharing one request
+	// context) only one takes the store, so it is recycled once.
+	store := bc.pluginLogs.Swap(nil)
 	if store == nil {
 		return nil
 	}
-	bc.pluginLogs.Store(nil)
 
 	store.mu.Lock()
 	logs := store.logs
-	// Reset with fresh pre-allocated slice before returning to pool
-	store.logs = make([]PluginLogEntry, 0, 8)
+	store.logs = nil
+	store.drained = true
+	// Back to the pool only when no plugin scope holds it; otherwise the last release recycles it.
+	recycle := store.recycleLocked()
 	store.mu.Unlock()
-
-	// Return the store to the pool for reuse
-	pluginLogStorePool.Put(store)
+	if recycle {
+		pluginLogStorePool.Put(store)
+	}
 
 	if len(logs) == 0 {
 		return nil
