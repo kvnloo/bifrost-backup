@@ -2228,6 +2228,35 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		}
 		itemID := state.ItemIDs["reasoning"]
 		reasoningText := state.ReasoningBuffer.String()
+		var itemIDPtr *string
+		if itemID != "" {
+			itemIDPtr = &itemID
+		}
+		// Close the summary part the deltas were written to, as the native
+		// converters do, so clients that track summary parts see it finish.
+		responses = append(responses, &BifrostResponsesStreamResponse{
+			Type:           ResponsesStreamResponseTypeReasoningSummaryTextDone,
+			SequenceNumber: state.SequenceNumber,
+			OutputIndex:    Ptr(state.ReasoningOutputIndex),
+			ItemID:         itemIDPtr,
+			SummaryIndex:   Ptr(0),
+			Text:           Ptr(reasoningText),
+			ExtraFields:    cr.ExtraFields,
+		})
+		state.SequenceNumber++
+		responses = append(responses, &BifrostResponsesStreamResponse{
+			Type:           ResponsesStreamResponseTypeReasoningSummaryPartDone,
+			SequenceNumber: state.SequenceNumber,
+			OutputIndex:    Ptr(state.ReasoningOutputIndex),
+			ItemID:         itemIDPtr,
+			SummaryIndex:   Ptr(0),
+			Part: &ResponsesMessageContentBlock{
+				Type: ResponsesOutputMessageContentTypeSummaryText,
+				Text: Ptr(reasoningText),
+			},
+			ExtraFields: cr.ExtraFields,
+		})
+		state.SequenceNumber++
 		reasoningType := ResponsesMessageTypeReasoning
 		role := ResponsesInputMessageRoleAssistant
 		doneItem := &ResponsesMessage{
@@ -2238,10 +2267,14 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 					{Type: ResponsesOutputMessageContentTypeReasoning, Text: &reasoningText},
 				},
 			},
+			// The summary the stream wrote to; summary_index 0 resolves against it.
+			ResponsesReasoning: &ResponsesReasoning{
+				Summary: []ResponsesReasoningSummary{
+					{Type: ResponsesReasoningContentBlockTypeSummaryText, Text: reasoningText},
+				},
+			},
 		}
-		if itemID != "" {
-			doneItem.ID = &itemID
-		}
+		doneItem.ID = itemIDPtr
 		responses = append(responses, &BifrostResponsesStreamResponse{
 			Type:           ResponsesStreamResponseTypeOutputItemDone,
 			SequenceNumber: state.SequenceNumber,
@@ -2279,6 +2312,9 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 				Content: &ResponsesMessageContent{
 					ContentBlocks: []ResponsesMessageContentBlock{},
 				},
+				ResponsesReasoning: &ResponsesReasoning{
+					Summary: []ResponsesReasoningSummary{},
+				},
 			}
 			responses = append(responses, &BifrostResponsesStreamResponse{
 				Type:           ResponsesStreamResponseTypeOutputItemAdded,
@@ -2286,6 +2322,22 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 				OutputIndex:    Ptr(outputIndex),
 				Item:           item,
 				ExtraFields:    cr.ExtraFields,
+			})
+			state.SequenceNumber++
+			// The deltas below are summary text, so open the summary part they write
+			// to first. Without it, Responses clients that accumulate the stream (the
+			// official OpenAI SDKs) have no part at summary_index 0 and abort.
+			responses = append(responses, &BifrostResponsesStreamResponse{
+				Type:           ResponsesStreamResponseTypeReasoningSummaryPartAdded,
+				SequenceNumber: state.SequenceNumber,
+				OutputIndex:    Ptr(outputIndex),
+				ItemID:         &itemID,
+				SummaryIndex:   Ptr(0),
+				Part: &ResponsesMessageContentBlock{
+					Type: ResponsesOutputMessageContentTypeSummaryText,
+					Text: Ptr(""),
+				},
+				ExtraFields: cr.ExtraFields,
 			})
 			state.SequenceNumber++
 			state.ReasoningItemAdded = true
@@ -2297,6 +2349,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			Type:           ResponsesStreamResponseTypeReasoningSummaryTextDelta,
 			SequenceNumber: state.SequenceNumber,
 			OutputIndex:    Ptr(state.ReasoningOutputIndex),
+			SummaryIndex:   Ptr(0),
 			Delta:          delta.Reasoning,
 			ExtraFields:    cr.ExtraFields,
 		}
